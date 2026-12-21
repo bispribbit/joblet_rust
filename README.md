@@ -112,7 +112,88 @@ Joblet requires a **64-bit platform**. Continuous integration tests:
 
 ## Performance
 
-Measured against the C++ library on the same machine: the tables are being made with [`scripts/compare.py`](scripts/compare.py).
+Rust runs at the speed of the C++ library, on one thread and on several. These are averages over 42 kinds of operations on one thread, and 14 workloads at two or more thread counts. Below 1, Rust is faster:
+
+| Rust / C++, geometric mean of all rows | One thread | Several threads |
+| --- | ---: | ---: |
+| Linux x64, clang++ | 0.96 | 0.97 |
+| Linux x64, g++ | 1.02 | 0.99 |
+| Linux ARM64, clang++ | 0.98 | 1.00 |
+| Linux ARM64, g++ | 0.96 | 0.99 |
+| Windows x64, clang-cl | 0.93 | 0.99 |
+| Windows x64, MSVC | 0.85 | 0.91 |
+| macOS ARM64, Apple clang++ | 1.00 | 1.01 |
+
+Median times on Linux, on one thread:
+
+| ns per operation | x64: g++ | clang++ | **Rust** | ARM64: g++ | clang++ | **Rust** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Add | 10.27 | 10.60 | **10.00** | 9.40 | 8.80 | **8.41** |
+| Add a batch of 64, per joblet | 2.01 | 1.77 | **1.69** | 2.48 | 2.15 | **2.03** |
+| Add, then remove | 19.89 | 20.84 | **19.83** | 18.28 | 18.30 | **18.28** |
+| Remove, hit | 12.30 | 13.25 | **12.36** | 14.61 | 14.52 | **14.37** |
+| Remove, miss | 2.05 | 2.33 | **2.33** | 2.39 | 2.38 | **2.38** |
+| Remove with a mask, hit | 12.28 | 13.28 | **12.45** | 10.94 | 10.06 | **10.07** |
+| Add to a full subtree, evicting | 46.79 | 48.40 | **45.94** | 44.01 | 45.24 | **40.97** |
+| Add to a full subtree, spilling | 32.42 | 32.46 | **31.10** | 35.68 | 35.03 | **34.82** |
+| Boost, per joblet | 1.16 | 1.14 | **1.34** | 1.61 | 1.52 | **1.46** |
+| Steal from another domain | 14.59 | 15.28 | **14.57** | 17.26 | 16.25 | **16.67** |
+
+On 4 threads, for all of them together:
+
+| ns per operation | x64: g++ | clang++ | **Rust** | ARM64: g++ | clang++ | **Rust** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local adds and removals | 7.49 | 8.20 | **7.49** | 4.59 | 4.36 | **4.40** |
+| One subtree for all the threads | 22.23 | 23.46 | **26.85** | 17.56 | 16.69 | **16.39** |
+| Mixed priorities | 83.45 | 84.54 | **84.29** | 81.73 | 85.18 | **88.01** |
+| Steals | 25.68 | 24.30 | **24.48** | 19.43 | 18.78 | **18.55** |
+| Bursts of 512 | 6.35 | 5.81 | **5.98** | 4.17 | 4.19 | **4.11** |
+| Fork and join | 22.04 | 22.20 | **21.19** | 15.63 | 15.90 | **15.11** |
+| Task graph, stencil | 39.23 | 38.59 | **38.07** | 49.47 | 50.12 | **49.66** |
+| Many producers, one consumer | 38.52 | 37.63 | **37.66** | 28.72 | 27.99 | **29.58** |
+
+The same on Windows (Ryzen 9 5900X), the first rows on one thread and the last ones on 6:
+
+| ns per operation | MSVC | clang-cl | **Rust** |
+| --- | ---: | ---: | ---: |
+| Add | 5.54 | 4.45 | **4.01** |
+| Add a batch of 64, per joblet | 2.15 | 1.74 | **1.64** |
+| Add, then remove | 10.66 | 8.80 | **8.57** |
+| Remove, hit | 9.38 | 7.77 | **8.44** |
+| Remove, miss | 2.75 | 3.12 | **2.68** |
+| Remove with a mask, hit | 10.16 | 8.82 | **9.33** |
+| Add to a full subtree, evicting | 24.06 | 23.11 | **20.87** |
+| Add to a full subtree, spilling | 20.65 | 18.40 | **16.47** |
+| Boost, per joblet | 1.09 | 1.16 | **1.16** |
+| Steal from another domain | 14.45 | 13.90 | **12.43** |
+| Local adds and removals | 1.77 | 1.57 | **1.45** |
+| One subtree for all the threads | 12.72 | 12.85 | **13.20** |
+| Mixed priorities | 59.79 | 53.29 | **53.34** |
+| Steals | 13.73 | 13.88 | **14.25** |
+| Bursts of 512 | 2.87 | 2.70 | **2.74** |
+| Fork and join | 9.32 | 8.58 | **8.50** |
+| Task graph, stencil | 12.67 | 12.42 | **12.32** |
+| Many producers, one consumer | 16.20 | 14.88 | **15.26** |
+
+How to read them:
+
+* **Setup:** the three builds run in turns, row by row: 11 rounds on GitHub's runners, 9 on the Ryzen. C++ and Rust use the same instructions, x86-64-v3 or the ARM64 baseline.
+* **Noise:** the rounds of a row differ by about 0.2% on one thread and 1% on 4 threads on Linux, by about 13% on the Ryzen, which was busy with other work, and by about 10% on macOS. Only the Linux numbers can tell a few percent apart. Another binary or another runner moves single rows by 10 to 20%, in both directions: `boost_n` on x64 went from 0.99 to 1.18 between two runs.
+* **Where Rust is slower:** g++ compiles the masked misses better than LLVM does, for C++ as for Rust (`remove_miss_masked/one`: 1.1 ns against 2.3 on x64). Against clang++, two rows were slower in both of our runs on Linux: hits in a tree of one subtree on ARM64 (7 to 8%), and 4 threads that fight over one subtree on x64 (14 to 20%). The first is no slower on x64, nor the second on ARM64 and Windows, and we found no difference in the work that the two builds do.
+* **Not measured:** more than 6 threads on Windows and more than 4 on Linux. The Ryzen had too few idle cores, and a thread that loses its core stops all the others there, in C++ as in Rust.
+
+Reproduce it with a C++ compiler, CMake and Python, or start the workflow [Benchmark](.github/workflows/benchmark.yml):
+
+```sh
+git clone https://github.com/nfrechette/joblet ../joblet
+git -C ../joblet checkout 6c8ee33ae0a0b4941da4db39301c1a30f1908852
+cmake -S cpp_reference -B target/cpp_reference -DJOBLET_DIR=../joblet
+cmake --build target/cpp_reference --config Release
+cargo build --release -p joblet_bench
+python scripts/compare.py "cpp=target/cpp_reference/joblet_cpp_bench" "rust=target/release/joblet_bench bench"
+```
+
+With Visual Studio, the C++ program is in `target/cpp_reference/Release`.
 
 ## Build and test
 
