@@ -9,18 +9,17 @@ use crate::thread_context::ThreadContext;
 
 /// Panics because a context is bound to another tree.
 ///
-/// It returns as far as the compiler knows, or a hot caller would *call* it and need a stack frame for that, where it
-/// now ends on a jump.
+/// It returns, and an unknown pointer, as far as the compiler knows. Otherwise a hot caller would *call* it and need a
+/// stack frame for that, where it now ends on a jump.
 #[cold]
 #[inline(never)]
-#[track_caller]
 pub(super) fn invalid_context_trap() -> *mut Joblet {
     assert!(
         !core::hint::black_box(true),
         "the context is not bound to this tree"
     );
 
-    core::ptr::null_mut()
+    core::hint::black_box(core::ptr::null_mut())
 }
 
 /// [`invalid_context_trap`] for a caller that returns the result of an add.
