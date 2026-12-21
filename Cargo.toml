@@ -17,6 +17,7 @@ joblet = { path = "crates/joblet", default-features = false }
 # External workspace dependencies
 anyhow = { version = "1.0.103" }
 loom = { version = "0.7" }
+parking_lot = { version = "0.12" }
 
 # The speed of the tree is the product: build release like the C++ reference (-O3, one translation unit)
 [profile.release]

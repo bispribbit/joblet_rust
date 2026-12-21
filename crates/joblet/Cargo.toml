@@ -19,5 +19,8 @@ cascade_stats = []
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
+[dev-dependencies]
+parking_lot.workspace = true
+
 [lints]
 workspace = true
