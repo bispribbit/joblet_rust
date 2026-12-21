@@ -299,7 +299,8 @@ impl InstructionSet {
         Self(InstructionSetKind::Aarch64LseRcpc)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    /// Without SSE2, on a kernel target, a function cannot turn AVX2 on.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     pub(crate) const fn is_x86_64_v3(self) -> bool {
         matches!(self.0, InstructionSetKind::X86_64V3)
     }

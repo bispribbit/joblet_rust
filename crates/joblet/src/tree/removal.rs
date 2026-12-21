@@ -72,7 +72,11 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     #[inline(always)]
     #[cfg_attr(
         not(all(windows, target_arch = "x86_64")),
-        allow(clippy::unused_self, reason = "the target holds the address")
+        expect(
+            clippy::missing_const_for_fn,
+            clippy::unused_self,
+            reason = "the target holds the address"
+        )
     )]
     pub(super) fn target_subtree<'tree>(
         &'tree self,

@@ -42,7 +42,7 @@ macro_rules! per_instruction_set {
                 tree.$body($($argument),*)
             }
 
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             #[inline(never)]
             fn x86_64_v3<const N: usize, S: TreeSettings>(tree: &Tree<N, S>, $($argument: $type),*) $(-> $result)? {
@@ -56,7 +56,7 @@ macro_rules! per_instruction_set {
                 tree.$body($($argument),*)
             }
 
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             if const { S::INSTRUCTION_SET.is_x86_64_v3() } {
                 // SAFETY: whoever made this `InstructionSet` promised that the processor has these features.
                 return unsafe { x86_64_v3(self, $($argument),*) };

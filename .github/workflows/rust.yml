@@ -105,7 +105,7 @@ jobs:
         done
         cargo run --quiet -p joblet_dispatch ${{ matrix.profile == 'release' && '--release' || '' }} --example tree_dispatch
 
-  # The libraries on targets that GitHub has no runner for. The tree needs 64-bit atomics.
+  # The libraries on targets that GitHub has no runner for. Like C++, the tree needs a 64-bit target.
   cross-targets:
     runs-on: ubuntu-latest
     strategy:
@@ -116,8 +116,6 @@ jobs:
           - target: x86_64-linux-android
           - target: aarch64-apple-ios
           - target: x86_64-apple-darwin
-          - target: i686-unknown-linux-gnu
-          - target: armv7-unknown-linux-gnueabihf
           # Bare metal, without `std` (as on a console)
           - target: aarch64-unknown-none
             no_std: true
@@ -155,6 +153,47 @@ jobs:
     - uses: Swatinem/rust-cache@v2
     - run: cargo test -p joblet --release --test loom --config 'profile.release.lto="off"'
 
+  # Checks the pointers, the data races and the weak memory orderings, over 16 schedules
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@nightly
+      with:
+        components: miri, rust-src
+    - uses: Swatinem/rust-cache@v2
+    - name: Miri (small trees)
+      env:
+        MIRIFLAGS: -Zmiri-many-seeds=0..16
+      run: cargo +nightly miri test -p joblet --test small_tree
+    - name: Miri (joblet_dispatch)
+      run: cargo +nightly miri test -p joblet_dispatch --test dispatch
+
+  # The C++ CI runs its tests under the same sanitizers
+  sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread]
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64-v3 -Z sanitizer=${{ matrix.sanitizer }}
+      # The sanitizers do not see through link-time optimization of the standard library
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@nightly
+      with:
+        components: rust-src
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ matrix.sanitizer }}
+    - name: Cargo Test
+      run: cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --release -p joblet -p joblet_dispatch --tests
+
   # Runs the same operations through C++ joblet and through Rust, and requires the same results after every one: what
   # was removed, the statistics and the internal counters. Both compilers, on both architectures.
   cpp-parity:
@@ -182,7 +221,8 @@ jobs:
     - name: Compare the traces
       run: |
         "$RUNNER_TEMP/reference/joblet_cpp_trace" > cpp.txt
-        target/release/joblet_bench trace > rust.txt
+        # With the counters, which the measured program does not have
+        cargo run --release -p joblet_bench --features stats --target-dir target/stats -- trace > rust.txt
         wc -l cpp.txt rust.txt
         test -s cpp.txt
         cmp cpp.txt rust.txt
