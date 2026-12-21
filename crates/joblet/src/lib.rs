@@ -70,6 +70,11 @@ mod sync;
 mod thread_context;
 mod tree;
 
+/// Runs the example of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct Readme;
+
 pub use crate::boost_context::BoostContext;
 pub use crate::joblet::{Handle, Joblet, JobletPtr, MAX_TAG, NUM_TAG_BITS};
 pub use crate::priority::Priority;
