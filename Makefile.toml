@@ -11,3 +11,22 @@ args = ["upgrade", "-i", "-v"]
 [tasks.update]
 command = "cargo"
 args = ["update"]
+
+# Explores the interleavings of the lock-free protocols, see `crates/joblet/tests/loom.rs`.
+[tasks.test-loom]
+command = "cargo"
+args = [
+    "test",
+    "--package",
+    "joblet",
+    "--release",
+    "--test",
+    "loom",
+    "--config",
+    'profile.release.lto="off"',
+    "--config",
+    "profile.release.debug=0",
+    "--config",
+    "profile.release.codegen-units=16",
+]
+env = { RUSTFLAGS = "--cfg loom" }
