@@ -1,0 +1,23 @@
+[package]
+name = "joblet"
+description = "Lock-free strict-priority work tree for job schedulers, a native Rust port of the C++ joblet library"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["alloc"]
+# `Tree::new` and `Tree::with_domains`, which allocate the payload of the tree.
+alloc = []
+# Assert checks in release builds. Debug builds always have them.
+assert_checks = []
+# Counts evictions in `TreeStats` (`JOBLET_EVICTION_STATS` in C++).
+eviction_stats = []
+# Counts the mask writes above the leaves (`JOBLET_CASCADE_STATS` in C++).
+cascade_stats = []
+
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+[lints]
+workspace = true

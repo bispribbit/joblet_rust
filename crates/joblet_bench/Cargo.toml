@@ -1,0 +1,18 @@
+[package]
+name = "joblet_bench"
+version = "0.1.0"
+description = "Validation and measurements of the Rust joblet port against the C++ library"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# Adds the eviction and cascade counts to the output of `trace`. They cost atomics: leave them out of measurements.
+stats = ["joblet/eviction_stats", "joblet/cascade_stats"]
+
+[dependencies]
+joblet = { workspace = true, features = ["alloc"] }
+anyhow.workspace = true
