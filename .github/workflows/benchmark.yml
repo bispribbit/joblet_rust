@@ -1,0 +1,49 @@
+name: Benchmark
+
+# Compares Rust with C++ on a GitHub runner, on demand. Runners are shared virtual machines of few cores: this is for the
+# architectures that you do not have at hand, not for the numbers of the README.
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: Part of the names of the rows to run
+        default: bm_
+      rounds:
+        description: Rounds over all the rows
+        default: "15"
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+    - name: Get C++ joblet v1.0.0
+      run: |
+        git clone https://github.com/nfrechette/joblet.git "$RUNNER_TEMP/joblet"
+        git -C "$RUNNER_TEMP/joblet" checkout 6c8ee33ae0a0b4941da4db39301c1a30f1908852
+    - name: Build and compare
+      env:
+        FILTER: ${{ inputs.filter }}
+        ROUNDS: ${{ inputs.rounds }}
+      run: |
+        compilers="clang++"
+        if [ "$RUNNER_OS" = Linux ]; then compilers="g++ clang++"; fi
+        builds=()
+        for cxx in $compilers; do
+          CXX=$cxx cmake -S cpp_reference -B "$RUNNER_TEMP/$cxx" -DJOBLET_DIR="$RUNNER_TEMP/joblet"
+          cmake --build "$RUNNER_TEMP/$cxx" --target joblet_cpp_bench
+          "$cxx" --version | head -1 >> "$GITHUB_STEP_SUMMARY"
+          builds+=("$cxx=$RUNNER_TEMP/$cxx/joblet_cpp_bench")
+        done
+        cargo build --release -p joblet_bench
+        python3 scripts/compare.py --rounds "$ROUNDS" --filter "$FILTER" "${builds[@]}" \
+          "rust=target/release/joblet_bench bench" | tee table.md
+        { rustc --version; echo; cat table.md; } >> "$GITHUB_STEP_SUMMARY"
