@@ -222,6 +222,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             N <= MAX_PRIORITIES,
             "a tree has at most MAX_PRIORITIES priorities"
         );
+        // Checks the counts of leaves and entries. Without this, only a context would evaluate the constant.
+        let _checked: BiasLayout = Self::BIAS;
         assert!(
             S::BOOST_SPILLED_FIRST_PERIOD >= 1,
             "BOOST_SPILLED_FIRST_PERIOD must be at least 1"

@@ -62,6 +62,8 @@ mod boost_context;
 mod joblet;
 mod node;
 mod priority;
+#[cfg(doctest)]
+mod rejected;
 mod settings;
 mod stats;
 mod sync;

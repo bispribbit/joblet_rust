@@ -17,12 +17,17 @@ pub struct Slot<T> {
 }
 
 impl<T: Copy> Slot<T> {
+    #[cfg(not(loom))]
     #[inline]
     pub(crate) const fn new(value: T) -> Self {
         Self {
-            #[cfg(not(loom))]
             value: core::cell::UnsafeCell::new(value),
-            #[cfg(loom)]
+        }
+    }
+
+    #[cfg(loom)]
+    pub(crate) fn new(value: T) -> Self {
+        Self {
             value: loom::cell::UnsafeCell::new(value),
         }
     }
