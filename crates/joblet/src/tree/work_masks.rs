@@ -130,14 +130,22 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.finish_add()
     }
 
-    /// Out of line so that the write of the leaf keeps fewer registers live and an add has no stack frame.
-    #[inline(never)]
-    fn publish_work_masks_above_leaf(&self, leaf_index: u32, priority: u32) {
+    per_instruction_set! {
+        /// Out of line so that the write of the leaf keeps fewer registers live and an add has no stack frame.
+        fn publish_work_masks_above_leaf(leaf_index: u32, priority: u32) = publish_work_masks_above_leaf_body;
+    }
+
+    #[inline(always)]
+    fn publish_work_masks_above_leaf_body(&self, leaf_index: u32, priority: u32) {
         self.publish_work_masks_above_leaf_in_place(leaf_index, priority);
     }
 
-    #[inline(never)]
-    fn publish_work_masks_above_leaf_for_add(
+    per_instruction_set! {
+        fn publish_work_masks_above_leaf_for_add(leaf_index: u32, priority: u32) -> AddResult<S> = publish_work_masks_above_leaf_for_add_body;
+    }
+
+    #[inline(always)]
+    fn publish_work_masks_above_leaf_for_add_body(
         &self,
         leaf_index: u32,
         priority: u32,

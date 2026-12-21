@@ -26,6 +26,53 @@ macro_rules! unroll_priorities {
     };
 }
 
+/// Declares a method that is out of line, and compiled once per [`InstructionSet`](crate::InstructionSet) that the
+/// settings of a program ask for. Its body is the method after `=`, which must be `#[inline(always)]`: a function takes
+/// on the target features of the one that it is inlined into.
+macro_rules! per_instruction_set {
+    (
+        $(#[$meta:meta])*
+        $visibility:vis fn $name:ident($($argument:ident: $type:ty),* $(,)?) $(-> $result:ty)? = $body:ident;
+    ) => {
+        $(#[$meta])*
+        #[inline(always)]
+        $visibility fn $name(&self, $($argument: $type),*) $(-> $result)? {
+            #[inline(never)]
+            fn compiled<const N: usize, S: TreeSettings>(tree: &Tree<N, S>, $($argument: $type),*) $(-> $result)? {
+                tree.$body($($argument),*)
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+            #[inline(never)]
+            fn x86_64_v3<const N: usize, S: TreeSettings>(tree: &Tree<N, S>, $($argument: $type),*) $(-> $result)? {
+                tree.$body($($argument),*)
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            #[target_feature(enable = "lse,rcpc")]
+            #[inline(never)]
+            fn aarch64_lse_rcpc<const N: usize, S: TreeSettings>(tree: &Tree<N, S>, $($argument: $type),*) $(-> $result)? {
+                tree.$body($($argument),*)
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if const { S::INSTRUCTION_SET.is_x86_64_v3() } {
+                // SAFETY: whoever made this `InstructionSet` promised that the processor has these features.
+                return unsafe { x86_64_v3(self, $($argument),*) };
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if const { S::INSTRUCTION_SET.is_aarch64_lse_rcpc() } {
+                // SAFETY: whoever made this `InstructionSet` promised that the processor has these features.
+                return unsafe { aarch64_lse_rcpc(self, $($argument),*) };
+            }
+
+            compiled(self, $($argument),*)
+        }
+    };
+}
+
 /// Declares a settings type for a [`Tree`](crate::Tree).
 ///
 /// Every item that is left out keeps the value of [`DefaultSettings`](crate::DefaultSettings).

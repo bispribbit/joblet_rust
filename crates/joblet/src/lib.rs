@@ -74,8 +74,8 @@ pub use crate::boost_context::BoostContext;
 pub use crate::joblet::{Handle, Joblet, JobletPtr, MAX_TAG, NUM_TAG_BITS};
 pub use crate::priority::Priority;
 pub use crate::settings::{
-    ContextValidation, DefaultSettings, IdleMask, IdleWake, IdleWakeMode, MultiDomain, NoIdleWake,
-    SingleDomain, SingleSubtree, Topology, TopologyKind, TreeSettings,
+    ContextValidation, DefaultSettings, IdleMask, IdleWake, IdleWakeMode, InstructionSet,
+    MultiDomain, NoIdleWake, SingleDomain, SingleSubtree, Topology, TopologyKind, TreeSettings,
 };
 #[cfg(feature = "cascade_stats")]
 pub use crate::stats::CascadeStats;

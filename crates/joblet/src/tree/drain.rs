@@ -131,9 +131,13 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         )
     }
 
-    /// The drain of a root scan.
-    #[inline(never)]
-    pub(super) fn try_remove_from_subtree_at_priority(
+    per_instruction_set! {
+        /// The drain of a root scan.
+        pub(super) fn try_remove_from_subtree_at_priority(context: &mut ThreadContext<'_, N, S>, target: DrainTarget<'_, N>, subtree_mask: u64) -> *mut Joblet = try_remove_from_subtree_at_priority_body;
+    }
+
+    #[inline(always)]
+    fn try_remove_from_subtree_at_priority_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         target: DrainTarget<'_, N>,
@@ -142,9 +146,13 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.try_remove_from_first_leaf(context, target, subtree_mask, false)
     }
 
-    /// The drain of our own subtree, which goes on with the rest of the tree when it misses.
-    #[inline(never)]
-    pub(super) fn drain_local(
+    per_instruction_set! {
+        /// The drain of our own subtree, which goes on with the rest of the tree when it misses.
+        pub(super) fn drain_local(context: &mut ThreadContext<'_, N, S>, target: DrainTarget<'_, N>, subtree_mask: u64) -> *mut Joblet = drain_local_body;
+    }
+
+    #[inline(always)]
+    fn drain_local_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         target: DrainTarget<'_, N>,
@@ -153,8 +161,12 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.try_remove_from_first_leaf(context, target, subtree_mask, true)
     }
 
-    #[inline(never)]
-    fn drain_local_retry(
+    per_instruction_set! {
+        fn drain_local_retry(context: &mut ThreadContext<'_, N, S>, target: DrainTarget<'_, N>, subtree_mask: u64) -> *mut Joblet = drain_local_retry_body;
+    }
+
+    #[inline(always)]
+    fn drain_local_retry_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         target: DrainTarget<'_, N>,
@@ -194,9 +206,13 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.try_remove_from_root(context, priority, root_mask)
     }
 
-    /// Clears the empty leaves on the way, and scans the rest of the subtree.
-    #[inline(never)]
-    fn try_remove_from_subtree_at_priority_retry(
+    per_instruction_set! {
+        /// Clears the empty leaves on the way, and scans the rest of the subtree.
+        fn try_remove_from_subtree_at_priority_retry(context: &mut ThreadContext<'_, N, S>, target: DrainTarget<'_, N>, subtree_mask: u64) -> *mut Joblet = try_remove_from_subtree_at_priority_retry_body;
+    }
+
+    #[inline(always)]
+    fn try_remove_from_subtree_at_priority_retry_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         target: DrainTarget<'_, N>,
@@ -337,12 +353,16 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
-    /// Completes a removal that has to clear masks or to give its entry to a spilled joblet.
-    ///
-    /// Loads the joblet itself: a function that returns one of its parameters keeps it alive in its caller, which then
-    /// calls it instead of jumping to it.
-    #[inline(never)]
-    fn finish_removal_slow(
+    per_instruction_set! {
+        /// Completes a removal that has to clear masks or to give its entry to a spilled joblet.
+        ///
+        /// Loads the joblet itself: a function that returns one of its parameters keeps it alive in its caller, which then
+        /// calls it instead of jumping to it.
+        fn finish_removal_slow(context: &mut ThreadContext<'_, N, S>, packed_entry: u32) -> *mut Joblet = finish_removal_slow_body;
+    }
+
+    #[inline(always)]
+    fn finish_removal_slow_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         packed_entry: u32,
@@ -469,11 +489,15 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         joblet
     }
 
-    /// Steals a run of joblets from one leaf of another subtree: returns one, and moves the rest to our own subtree.
-    ///
-    /// Returns null if the leaf has too few of them, or if other threads took them first.
-    #[inline(never)]
-    pub(super) fn try_bulk_steal_from_subtree(
+    per_instruction_set! {
+        /// Steals a run of joblets from one leaf of another subtree: returns one, and moves the rest to our own subtree.
+        ///
+        /// Returns null if the leaf has too few of them, or if other threads took them first.
+        pub(super) fn try_bulk_steal_from_subtree(context: &mut ThreadContext<'_, N, S>, victim_subtree_index: u32, priority: u32, subtree_mask: u64) -> *mut Joblet = try_bulk_steal_from_subtree_body;
+    }
+
+    #[inline(always)]
+    fn try_bulk_steal_from_subtree_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         victim_subtree_index: u32,

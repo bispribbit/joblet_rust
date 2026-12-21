@@ -100,6 +100,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     /// and gives them entries as others free up. Removals look at these lists too, in no particular order within a
     /// priority.
     ///
+    /// See [`Joblet`] for how to make the handle from a job.
+    ///
     /// Returns nothing, or the [`IdleMask`](crate::IdleMask) when the settings of the tree ask for it. In that case
     /// every add ends on a full barrier. Otherwise a caller with its own event count needs a `SeqCst` fence between
     /// the add and the load of that event count, on x86-64 too.
@@ -164,9 +166,13 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.publish_work_masks_for_add(leaf, leaf_index, joblet_bit, priority)
     }
 
-    /// The cold path of an add: takes over the release cache, or refills the add cache.
-    #[inline(never)]
-    fn add_with_empty_cache(
+    per_instruction_set! {
+        /// The cold path of an add: takes over the release cache, or refills the add cache.
+        fn add_with_empty_cache(context: &mut ThreadContext<'_, N, S>, joblet: *mut Joblet, priority: u32) -> AddResult<S> = add_with_empty_cache_body;
+    }
+
+    #[inline(always)]
+    fn add_with_empty_cache_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         joblet: *mut Joblet,

@@ -301,10 +301,14 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
-    /// Goes on with the walk at the priority in the high half of `packed_priority_mask`. `N` stands for the spill
-    /// lists.
-    #[inline(never)]
-    fn try_remove_masked_slow(
+    per_instruction_set! {
+        /// Goes on with the walk at the priority in the high half of `packed_priority_mask`. `N` stands for the spill
+        /// lists.
+        fn try_remove_masked_slow(context: &mut ThreadContext<'_, N, S>, packed_priority_mask: u32, steal_mask: u64) -> *mut Joblet = try_remove_masked_slow_body;
+    }
+
+    #[inline(always)]
+    fn try_remove_masked_slow_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         packed_priority_mask: u32,
@@ -455,10 +459,14 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         ptr::null_mut()
     }
 
-    /// Reached when the only work at the packed priority is outside the steal mask: jumps to the slow walk if a lower
-    /// priority has work that the masks allow, and misses without a stack frame otherwise.
-    #[inline(never)]
-    fn try_remove_masked_held(
+    per_instruction_set! {
+        /// Reached when the only work at the packed priority is outside the steal mask: jumps to the slow walk if a lower
+        /// priority has work that the masks allow, and misses without a stack frame otherwise.
+        fn try_remove_masked_held(context: &mut ThreadContext<'_, N, S>, packed_priority_mask: u32, steal_mask: u64) -> *mut Joblet = try_remove_masked_held_body;
+    }
+
+    #[inline(always)]
+    fn try_remove_masked_held_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         packed_priority_mask: u32,
@@ -489,9 +497,13 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         ptr::null_mut()
     }
 
-    /// Takes work of a priority from any other subtree, so that less important work does not go before it.
-    #[inline(never)]
-    fn try_remove_masked_outside(
+    per_instruction_set! {
+        /// Takes work of a priority from any other subtree, so that less important work does not go before it.
+        fn try_remove_masked_outside(context: &mut ThreadContext<'_, N, S>, priority: u32) -> *mut Joblet = try_remove_masked_outside_body;
+    }
+
+    #[inline(always)]
+    fn try_remove_masked_outside_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         priority: u32,

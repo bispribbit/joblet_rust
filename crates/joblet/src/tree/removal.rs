@@ -181,9 +181,13 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.try_remove_spilled_joblet_on_miss(context)
     }
 
-    /// Clears the stale root bit of our empty subtree, and goes on.
-    #[inline(never)]
-    fn clear_root_work_mask_and_retry(
+    per_instruction_set! {
+        /// Clears the stale root bit of our empty subtree, and goes on.
+        fn clear_root_work_mask_and_retry(context: &mut ThreadContext<'_, N, S>, priority: u32, subtree_index: u32) -> *mut Joblet = clear_root_work_mask_and_retry_body;
+    }
+
+    #[inline(always)]
+    fn clear_root_work_mask_and_retry_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         priority: u32,
@@ -285,9 +289,13 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         ptr::null_mut()
     }
 
-    /// Scans the other subtrees from `start_priority` down. The caller found every priority above it empty.
-    #[inline(never)]
-    pub(super) fn try_remove_from_root(
+    per_instruction_set! {
+        /// Scans the other subtrees from `start_priority` down. The caller found every priority above it empty.
+        pub(super) fn try_remove_from_root(context: &mut ThreadContext<'_, N, S>, start_priority: u32, start_root_mask: u64) -> *mut Joblet = try_remove_from_root_body;
+    }
+
+    #[inline(always)]
+    fn try_remove_from_root_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         start_priority: u32,
@@ -428,8 +436,12 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.drain_subtree(context, subtree, subtree_index, priority, subtree_mask)
     }
 
-    #[inline(never)]
-    fn try_remove_from_domains_slow(
+    per_instruction_set! {
+        fn try_remove_from_domains_slow(context: &mut ThreadContext<'_, N, S>, start_priority: u32, start_root_mask: u64) -> *mut Joblet = try_remove_from_domains_slow_body;
+    }
+
+    #[inline(always)]
+    fn try_remove_from_domains_slow_body(
         &self,
         context: &mut ThreadContext<'_, N, S>,
         start_priority: u32,

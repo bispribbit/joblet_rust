@@ -261,6 +261,55 @@ impl fmt::Debug for ContextValidation {
     }
 }
 
+/// The instructions that the hot functions of a tree may use on top of those that the whole program is compiled for.
+///
+/// This is for a program that runs on the baseline of its architecture and picks a faster tree when the processor
+/// allows it, which the crate `joblet_dispatch` does. A program compiled for the higher level needs nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstructionSet(InstructionSetKind);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstructionSetKind {
+    Compiled,
+    X86_64V3,
+    Aarch64LseRcpc,
+}
+
+impl InstructionSet {
+    /// The instructions that the program is compiled for.
+    pub const COMPILED: Self = Self(InstructionSetKind::Compiled);
+
+    /// The AVX2, BMI1, BMI2, LZCNT and POPCNT instructions of x86-64-v3. The same as [`Self::COMPILED`] on another
+    /// architecture.
+    ///
+    /// # Safety
+    /// The processor that runs a tree with this setting must have all of them.
+    pub const unsafe fn x86_64_v3() -> Self {
+        Self(InstructionSetKind::X86_64V3)
+    }
+
+    /// The LSE atomics of `ARMv8.1` and the `RCpc` loads of `ARMv8.3`. The same as [`Self::COMPILED`] on another
+    /// architecture.
+    ///
+    /// Set [`RELAXED_PRIORITY_WALK`](TreeSettings::RELAXED_PRIORITY_WALK) to false along with it.
+    ///
+    /// # Safety
+    /// The processor that runs a tree with this setting must have both.
+    pub const unsafe fn aarch64_lse_rcpc() -> Self {
+        Self(InstructionSetKind::Aarch64LseRcpc)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const fn is_x86_64_v3(self) -> bool {
+        matches!(self.0, InstructionSetKind::X86_64V3)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const fn is_aarch64_lse_rcpc(self) -> bool {
+        matches!(self.0, InstructionSetKind::Aarch64LseRcpc)
+    }
+}
+
 /// The compile-time options of a [`Tree`](crate::Tree) and of its contexts.
 ///
 /// Declare a type with [`tree_settings!`](crate::tree_settings), which fills in the defaults. The measurements quoted
@@ -303,6 +352,9 @@ pub trait TreeSettings: 'static {
 
     /// Whether every call checks that its context is bound to the tree.
     const CONTEXT_VALIDATION: ContextValidation = ContextValidation::CHECKED;
+
+    /// The instructions of the hot functions, for a program that picks its tree at run time.
+    const INSTRUCTION_SET: InstructionSet = InstructionSet::COMPILED;
 
     /// One boost in this many looks at the spill lists of a priority before its resident joblets. At least 1.
     const BOOST_SPILLED_FIRST_PERIOD: u32 = 4;

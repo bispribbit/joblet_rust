@@ -10,6 +10,28 @@ use crate::sync::{AtomicPtr, Relaxed, Release};
 /// other, and hand its address to [`Tree::add`](crate::Tree::add). The tree stores no payload and no callback: your
 /// removal loop converts the pointer back and runs the job as it likes.
 ///
+/// Make the pointer from the job, not from its field: a pointer made from a reference to the joblet may only be used for
+/// the joblet, and turning it back into one to the job is undefined behavior.
+///
+/// ```
+/// use core::ptr::NonNull;
+/// use joblet::Joblet;
+///
+/// #[repr(C)]
+/// struct Job {
+///     joblet: Joblet,
+///     input: u32,
+/// }
+///
+/// let job = Job { joblet: Joblet::new(), input: 3 };
+/// let joblet: NonNull<Joblet> = NonNull::from(&job).cast(); // Not `NonNull::from(&job.joblet)`.
+///
+/// // What a removal loop does with the joblet that it got.
+/// // SAFETY: the pointer comes from a `Job` that is alive and that nobody changes.
+/// let job = unsafe { joblet.cast::<Job>().as_ref() };
+/// assert_eq!(job.input, 3);
+/// ```
+///
 /// A joblet must stay at its address, alive, from the add until the removal that returns it.
 #[repr(C, align(8))]
 pub struct Joblet {
