@@ -189,8 +189,11 @@ fn invalid_layouts_are_refused() {
             assert!(Tree::with_build(build, layout).is_none(), "{layout:?}");
         }
 
-        assert!(Tree::with_build(build, Layout::SingleDomain(64)).is_some());
-        assert!(Tree::with_build(build, Layout::MultiDomain(65)).is_some());
+        // Miri takes minutes to allocate these.
+        if !cfg!(miri) {
+            assert!(Tree::with_build(build, Layout::SingleDomain(64)).is_some());
+            assert!(Tree::with_build(build, Layout::MultiDomain(65)).is_some());
+        }
     }
 }
 
