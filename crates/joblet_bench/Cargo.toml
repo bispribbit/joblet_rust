@@ -16,3 +16,4 @@ stats = ["joblet/eviction_stats", "joblet/cascade_stats"]
 [dependencies]
 joblet = { workspace = true, features = ["alloc"] }
 anyhow.workspace = true
+core_affinity.workspace = true

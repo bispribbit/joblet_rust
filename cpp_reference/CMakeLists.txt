@@ -26,3 +26,9 @@ endif()
 add_executable(joblet_cpp_trace trace.cpp)
 target_include_directories(joblet_cpp_trace PRIVATE "${JOBLET_DIR}/includes")
 target_compile_definitions(joblet_cpp_trace PRIVATE JOBLET_EVICTION_STATS JOBLET_CASCADE_STATS)
+
+# Measured without the counters above, which cost atomics
+find_package(Threads REQUIRED)
+add_executable(joblet_cpp_bench bench.cpp)
+target_include_directories(joblet_cpp_bench PRIVATE "${JOBLET_DIR}/includes")
+target_link_libraries(joblet_cpp_bench PRIVATE Threads::Threads)
