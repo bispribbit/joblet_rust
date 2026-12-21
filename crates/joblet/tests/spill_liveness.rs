@@ -15,8 +15,8 @@
 mod common;
 
 use common::{
-    Joblets, TestContext, TestSettings, TestTree, add, flushed_stats, num_accounted_entries,
-    variant_tests,
+    Joblets, TestContext, TestSettings, TestTree, add, add_range, assert_empty, drain_and_count,
+    num_accounted_entries, variant_tests,
 };
 use joblet::Priority;
 
@@ -39,9 +39,13 @@ fn add_share<S: TestSettings>(
 ) {
     let num_adds = joblets.len() / NUM_THREADS;
 
-    for index in thread_index * num_adds..(thread_index + 1) * num_adds {
-        add(tree, context, joblets.get(index), Priority::Normal.into());
-    }
+    add_range(
+        tree,
+        context,
+        joblets,
+        thread_index * num_adds..(thread_index + 1) * num_adds,
+        Priority::Normal,
+    );
 }
 
 /// Removes joblets and adds them back, and returns the index of every joblet that it removed.
@@ -68,13 +72,10 @@ fn churn<S: TestSettings>(
 fn drain_completely<S: TestSettings>(tree: &TestTree<S>, joblets: &Joblets) {
     let mut context = TestContext::new(tree);
 
-    let num_removed = core::iter::from_fn(|| tree.try_remove(&mut context)).count();
-    assert_eq!(num_removed, joblets.len() as usize);
+    let num_removed = drain_and_count(tree, &mut context);
+    assert_eq!(num_removed, joblets.len());
 
-    let stats = flushed_stats(tree, &mut [&mut context]);
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
+    assert_empty(tree, [&mut context]);
 }
 
 /// More workers than subtrees, all of them over capacity: consumers also run into the claims of their neighbours.

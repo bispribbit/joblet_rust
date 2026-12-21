@@ -25,31 +25,11 @@ use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use common::{Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, flushed_stats};
-use joblet::{Joblet, MAX_PRIORITIES, Priority, ThreadContext, Tree, TreeSettings, tree_settings};
-
-/// Declares settings with the defaults, and the same settings with every option flipped.
-macro_rules! settings_and_flipped {
-    ($name:ident, $flipped:ident { $($body:tt)* }) => {
-        tree_settings! {
-            struct $name { $($body)* }
-        }
-        tree_settings! {
-            struct $flipped {
-                $($body)*
-                const FREE_ENTRY_RELEASE_CACHE: bool = false;
-                const FREE_ENTRY_CACHE_BY_POINTER: bool =
-                    !<common::Defaults as TreeSettings>::FREE_ENTRY_CACHE_BY_POINTER;
-                const DEFER_CACHED_LEAF_CLEAR: bool = false;
-                const SPLIT_DRAIN: bool = false;
-                const RELAXED_PRIORITY_WALK: bool =
-                    !<common::Defaults as TreeSettings>::RELAXED_PRIORITY_WALK;
-                const CONTEXT_VALIDATION: joblet::ContextValidation =
-                    <common::NoValidateContext as TreeSettings>::CONTEXT_VALIDATION;
-            }
-        }
-    };
-}
+use common::{
+    Joblets, Random, StopOnPanic, TestContext, TestSettings, TestTree, add, assert_empty,
+    drain_and_count, settings_and_flipped, settings_tests, wait_for_all,
+};
+use joblet::{Joblet, MAX_PRIORITIES, Priority, ThreadContext, Tree};
 
 const TEST_PERIOD: u32 = 8;
 
@@ -57,25 +37,6 @@ settings_and_flipped! {
     Starved, StarvedFlipped {
         const STARVED_REMOVAL_PERIOD: u32 = TEST_PERIOD;
     }
-}
-
-/// Runs every `fn name<S>()` with the default settings and with the flipped ones.
-macro_rules! settings_tests {
-    ([$defaults:ident, $flipped:ident] $($name:ident),* $(,)?) => {
-        $(
-            mod $name {
-                #[test]
-                fn defaults() {
-                    super::$name::<super::$defaults>();
-                }
-
-                #[test]
-                fn flipped() {
-                    super::$name::<super::$flipped>();
-                }
-            }
-        )*
-    };
 }
 
 settings_tests! {
@@ -190,25 +151,6 @@ fn assert_served(
     assert_eq!(served.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
 }
 
-fn drain_and_count<const N: usize, S: TestSettings>(
-    tree: &Tree<N, S>,
-    context: &mut ThreadContext<'_, N, S>,
-) -> u32 {
-    core::iter::from_fn(|| tree.try_remove(context)).count() as u32
-}
-
-/// Checks that the tree is empty, and that every entry came back. The other contexts must be flushed.
-fn assert_tree_is_empty<const N: usize, S: TestSettings>(
-    tree: &Tree<N, S>,
-    context: &mut ThreadContext<'_, N, S>,
-) {
-    let stats = flushed_stats(tree, &mut [context]);
-
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
-}
-
 fn serves_a_waiting_priority_once_a_period<S: TestSettings>() {
     const NUM_LOW: u32 = 4;
 
@@ -225,7 +167,7 @@ fn serves_a_waiting_priority_once_a_period<S: TestSettings>() {
     assert_served(&served, &work, TEST_PERIOD, [LOW; NUM_LOW as usize]);
 
     assert_eq!(drain_and_count(&tree, &mut context), NUM_STREAM);
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn serves_every_waiting_joblet_in_turn<S: TestSettings>() {
@@ -267,7 +209,7 @@ fn serves_every_waiting_joblet_in_turn<S: TestSettings>() {
     }
 
     assert_eq!(drain_and_count(&tree, &mut context), work.len());
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn never_passes_over_priority_0<S: TestSettings>() {
@@ -296,7 +238,7 @@ fn never_passes_over_priority_0<S: TestSettings>() {
     .concat();
     assert_eq!(removed, expected);
 
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn rotates_between_the_waiting_priorities<S: TestSettings>() {
@@ -322,7 +264,7 @@ fn rotates_between_the_waiting_priorities<S: TestSettings>() {
     assert_served(&served, &work, PERIOD, expected);
 
     assert_eq!(drain_and_count(&tree, &mut context), NUM_STREAM);
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 /// Fills a subtree with high priority work so that all the low work spills, and checks that a context which only does
@@ -352,7 +294,7 @@ fn check_spilled_joblets_come_oldest_first<S: TestSettings>(
 
     assert_eq!(tree.stats().num_spilled_joblets, 0);
     assert_eq!(drain_and_count(&tree, &mut context), num_resident);
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn takes_spilled_joblets_of_the_served_priority_oldest_first<S: TestSettings>() {
@@ -377,8 +319,7 @@ fn takes_waiting_work_from_another_subtree<S: TestSettings>() {
 
     assert_eq!(drain_and_count(&tree, &mut context), NUM_STREAM);
 
-    other_context.flush();
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context, &mut other_context]);
 }
 
 fn keeps_the_order_strict_for_a_context_with_a_period_of_0<S: TestSettings>() {
@@ -408,7 +349,7 @@ fn keeps_the_order_strict_for_a_context_with_a_period_of_0<S: TestSettings>() {
     assert_served(&served, &work, PERIOD, [LOW; NUM_LOW as usize]);
 
     assert_eq!(drain_and_count(&tree, &mut context), NUM_STREAM);
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 /// Checks the rotation between a priority in the middle and the least important one, behind a stream at priority 1.
@@ -446,7 +387,7 @@ fn check_rotation_at_count<const N: usize, S: TestSettings>() {
     assert_served(&served, &work, TEST_PERIOD, expected);
 
     assert_eq!(drain_and_count(&tree, &mut context), NUM_STREAM);
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn rotates_at_other_counts_of_priorities<S: TestSettings>() {
@@ -454,30 +395,6 @@ fn rotates_at_other_counts_of_priorities<S: TestSettings>() {
     check_rotation_at_count::<5, S>();
     check_rotation_at_count::<8, S>();
     check_rotation_at_count::<MAX_PRIORITIES, S>();
-}
-
-/// A small xorshift generator: the test only needs a mix that repeats.
-struct Random(u64);
-
-impl Random {
-    /// Returns a number below `bound`.
-    const fn below(&mut self, bound: u32) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 32) % bound as u64) as u32
-    }
-}
-
-/// Sets the flag when the thread that holds it panics, so that the others stop to wait for its removals.
-struct AbortOnPanic<'a>(&'a AtomicBool);
-
-impl Drop for AbortOnPanic<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
 }
 
 /// Starved removals race ordinary ones, steals and the hand over of entries to spilled joblets, in a full tree.
@@ -505,11 +422,11 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
         })
         .collect();
 
-    let mut random = Random(4321);
+    let mut random = Random::new(4321);
 
     for index in 0..num_joblets {
         let context = &mut contexts[(index % NUM_WORKERS) as usize];
-        let priority = random.below(NUM_PRIORITIES as u32);
+        let priority = random.priority();
         add(&tree, context, joblets.get(index), priority);
     }
 
@@ -521,14 +438,11 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
     let is_aborted = AtomicBool::new(false);
 
     let work = |mut context: TestContext<'_, S>| {
-        let _abort_on_panic = AbortOnPanic(&is_aborted);
-        let mut random = Random(u64::from(context.subtree_index()) + 1);
+        let _stop_on_panic = StopOnPanic(&is_aborted);
+        let mut random = Random::new(u64::from(context.subtree_index()) + 1);
 
         // Start together, so that no worker drains the tree alone.
-        num_ready.fetch_add(1, Ordering::AcqRel);
-        while num_ready.load(Ordering::Acquire) != NUM_WORKERS {
-            std::thread::yield_now();
-        }
+        wait_for_all(&num_ready, NUM_WORKERS);
 
         while num_completed.load(Ordering::Relaxed) < num_joblets
             && !is_aborted.load(Ordering::Relaxed)
@@ -540,7 +454,7 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
             let index = joblets.index_of(joblet) as usize;
 
             if num_runs[index].fetch_add(1, Ordering::Relaxed) + 1 < NUM_ROUNDS {
-                let priority = random.below(NUM_PRIORITIES as u32);
+                let priority = random.priority();
                 add(&tree, &mut context, joblet, priority);
             } else {
                 num_completed.fetch_add(1, Ordering::Relaxed);
@@ -563,10 +477,7 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
         "a joblet ran too often, and another one not often enough"
     );
 
-    let stats = tree.stats();
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
+    assert_empty(&tree, []);
 }
 
 fn under_a_priority_mask_serves_only_the_priorities_of_the_mask<S: TestSettings>() {
@@ -599,8 +510,7 @@ fn under_a_priority_mask_serves_only_the_priorities_of_the_mask<S: TestSettings>
     assert_eq!(num_high, NUM_STREAM as usize);
     assert_eq!(drain_and_count(&tree, &mut context), 2 * NUM_WAITING);
 
-    other_context.flush();
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context, &mut other_context]);
 }
 
 fn under_a_priority_mask_keeps_the_order_strict_for_a_context_with_a_period_of_0<
@@ -621,7 +531,7 @@ fn under_a_priority_mask_keeps_the_order_strict_for_a_context_with_a_period_of_0
     assert_eq!(served, []);
 
     assert_eq!(drain_and_count(&tree, &mut context), work.len());
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn under_a_priority_mask_takes_spilled_joblets_of_the_served_priority_oldest_first<
@@ -659,7 +569,8 @@ fn under_a_steal_mask_serves_only_the_subtrees_of_the_mask<S: TestSettings>() {
         NUM_STREAM + NUM_WAITING
     );
 
-    outside_context.flush();
-    inside_context.flush();
-    assert_tree_is_empty(&tree, &mut context);
+    assert_empty(
+        &tree,
+        [&mut context, &mut outside_context, &mut inside_context],
+    );
 }

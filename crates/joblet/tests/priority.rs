@@ -13,7 +13,9 @@
 
 mod common;
 
-use common::{Joblets, TestContext, TestSettings, TestTree, add, variant_tests};
+use common::{
+    Joblets, TestContext, TestSettings, TestTree, add, add_range, assert_empty, variant_tests,
+};
 use joblet::Priority;
 
 variant_tests! {
@@ -94,14 +96,13 @@ fn ordering_with_work_spread_over_many_subtrees<S: TestSettings>() {
     let mut contexts: Vec<_> = (0..NUM_SUBTREES).map(|_| TestContext::new(&tree)).collect();
 
     // The consumer owns subtree 0, which holds only low priority work: a drain of the local work first would show.
-    for index in 0..NUM_LOW_JOBLETS {
-        add(
-            &tree,
-            &mut contexts[0],
-            joblets.get(index),
-            Priority::Low.into(),
-        );
-    }
+    add_range(
+        &tree,
+        &mut contexts[0],
+        &joblets,
+        0..NUM_LOW_JOBLETS,
+        Priority::Low,
+    );
 
     for index in 0..NUM_REALTIME_JOBLETS {
         let context = &mut contexts[1 + (index % NUM_REALTIME_SUBTREES) as usize];
@@ -125,11 +126,5 @@ fn ordering_with_work_spread_over_many_subtrees<S: TestSettings>() {
         |index| index >= NUM_LOW_JOBLETS,
     );
 
-    for context in &mut contexts {
-        context.flush();
-    }
-
-    let stats = tree.stats();
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
+    assert_empty(&tree, &mut contexts);
 }

@@ -16,11 +16,10 @@
 
 mod common;
 
-use core::ops::Range;
-
 use common::{
-    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, flushed_stats,
-    num_accounted_entries, variant_tests,
+    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, add_range,
+    assert_each_removed_once, assert_empty, assert_full, drain, num_accounted_entries,
+    variant_tests,
 };
 use joblet::Priority;
 
@@ -30,58 +29,6 @@ variant_tests! {
     spill_list_integrity_multi_threaded,
     spills_and_evicts_across_subtrees,
     spills_rather_than_evicting_across_subtrees,
-}
-
-fn add_range<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-    indices: Range<u32>,
-    priority: Priority,
-) {
-    for index in indices {
-        add(tree, context, joblets.get(index), priority.into());
-    }
-}
-
-/// Removes joblets until a removal misses, and returns their indices in the order of their removal.
-fn drain<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-) -> Vec<u32> {
-    core::iter::from_fn(|| tree.try_remove(context))
-        .map(|joblet| joblets.index_of(joblet))
-        .collect()
-}
-
-fn assert_each_removed_once(mut removed: Vec<u32>, num_joblets: u32) {
-    assert_eq!(removed.len(), num_joblets as usize, "removed joblets");
-
-    removed.sort_unstable();
-    assert!(
-        removed.into_iter().eq(0..num_joblets),
-        "a joblet came back twice, and another one never"
-    );
-}
-
-/// Checks that the tree is empty, and that every entry came back.
-fn assert_recovered<S: TestSettings>(tree: &TestTree<S>, contexts: &mut [&mut TestContext<'_, S>]) {
-    let stats = flushed_stats(tree, contexts);
-
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
-}
-
-/// Checks that every entry holds a joblet, and that `num_spilled` more wait on the spill lists.
-fn assert_full<S: TestSettings>(tree: &TestTree<S>, num_spilled: u32) {
-    let stats = tree.stats();
-
-    assert_eq!(stats.num_total_joblets, tree.capacity() + num_spilled);
-    assert_eq!(stats.num_spilled_joblets, num_spilled);
-    assert_eq!(stats.num_free_entries, 0);
-    assert_eq!(num_accounted_entries(&stats), tree.capacity());
 }
 
 #[cfg_attr(
@@ -124,10 +71,10 @@ fn spills_and_recovers_single_threaded<S: TestSettings>() {
     assert_full(&tree, NUM_SPILLED);
     assert_num_evictions(&tree, 0);
 
-    assert_each_removed_once(drain(&tree, &mut context, &joblets), num_joblets);
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..num_joblets);
 
     // A removal hands its entry to a spilled joblet. If that lost the entry, only the free entries would tell.
-    assert_recovered(&tree, &mut [&mut context]);
+    assert_empty(&tree, [&mut context]);
 
     // A lost entry makes this spill early, and a duplicate one overwrites a resident joblet.
     add_range(
@@ -142,7 +89,7 @@ fn spills_and_recovers_single_threaded<S: TestSettings>() {
     assert_eq!(stats.num_total_joblets, num_resident);
     assert_eq!(stats.num_spilled_joblets, 0);
 
-    assert_each_removed_once(drain(&tree, &mut context, &joblets), num_resident);
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..num_resident);
 }
 
 fn evicts_lower_priority_work_when_full<S: TestSettings>() {
@@ -172,8 +119,8 @@ fn evicts_lower_priority_work_when_full<S: TestSettings>() {
 
     let removed = drain(&tree, &mut context, &joblets);
     assert_eq!(removed.first(), Some(&num_resident));
-    assert_each_removed_once(removed, num_resident + 1);
-    assert_recovered(&tree, &mut [&mut context]);
+    assert_each_removed_once(removed, 0..num_resident + 1);
+    assert_empty(&tree, [&mut context]);
 
     // The other way around: only more important work is resident, so the late joblet has to spill.
     add_range(
@@ -196,7 +143,7 @@ fn evicts_lower_priority_work_when_full<S: TestSettings>() {
     // The first removal gives the late joblet an entry, but at its own priority.
     let removed = drain(&tree, &mut context, &joblets);
     assert_eq!(removed.last(), Some(&num_resident));
-    assert_each_removed_once(removed, num_resident + 1);
+    assert_each_removed_once(removed, 0..num_resident + 1);
 
     assert_num_evictions(&TestTree::<S>::new(1).unwrap(), 0);
 }
@@ -269,7 +216,7 @@ fn spill_list_integrity_multi_threaded<S: TestSettings>() {
         });
 
         removed.extend(drain(&tree, &mut main_context, &joblets));
-        assert_each_removed_once(removed, num_joblets);
+        assert_each_removed_once(removed, 0..num_joblets);
 
         let stats = tree.stats();
         assert_eq!(stats.num_total_joblets, 0);
@@ -329,9 +276,9 @@ fn drain_in_order_and_refill<S: TestSettings>(
     // A spilled joblet gets an entry at its own priority, so it comes back in the band of that priority.
     let removed = drain(tree, &mut contexts[0], joblets);
     assert!(removed.iter().map(priority_of).is_sorted());
-    assert_each_removed_once(removed, joblets.len());
+    assert_each_removed_once(removed, 0..joblets.len());
 
-    assert_recovered(tree, &mut contexts.iter_mut().collect::<Vec<_>>());
+    assert_empty(tree, &mut *contexts);
 
     // An entry given to a joblet of another subtree stays an entry of its own subtree: every subtree fits its share.
     let refill_priorities = vec![Priority::Normal; contexts.len()];

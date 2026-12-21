@@ -21,10 +21,13 @@ mod common;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use common::{Joblets, NUM_PRIORITIES, NUM_TEST_JOBLETS, TestTree, add, add_batch, flushed_stats};
+use common::{
+    Joblets, NUM_PRIORITIES, NUM_TEST_JOBLETS, StopOnPanic, TestTree, add, add_batch,
+    assert_each_removed_once, assert_empty, settings_and_flipped, settings_tests, wait_for_all,
+};
 use joblet::{
     BoostContext, Joblet, JobletPtr, MAX_TAG, NoIdleWake, Priority, SingleDomain, ThreadContext,
-    Tree, TreeSettings, tree_settings,
+    Tree, TreeSettings,
 };
 
 /// Settings with tags.
@@ -38,52 +41,10 @@ impl<S> TaggedSettings for S where
 {
 }
 
-/// Declares settings with the defaults, and the same settings with every option flipped.
-macro_rules! settings_and_flipped {
-    ($name:ident, $flipped:ident { $($body:tt)* }) => {
-        tree_settings! {
-            struct $name { $($body)* }
-        }
-        tree_settings! {
-            struct $flipped {
-                $($body)*
-                const FREE_ENTRY_RELEASE_CACHE: bool = false;
-                const FREE_ENTRY_CACHE_BY_POINTER: bool =
-                    !<common::Defaults as TreeSettings>::FREE_ENTRY_CACHE_BY_POINTER;
-                const DEFER_CACHED_LEAF_CLEAR: bool = false;
-                const SPLIT_DRAIN: bool = false;
-                const RELAXED_PRIORITY_WALK: bool =
-                    !<common::Defaults as TreeSettings>::RELAXED_PRIORITY_WALK;
-                const CONTEXT_VALIDATION: joblet::ContextValidation =
-                    <common::NoValidateContext as TreeSettings>::CONTEXT_VALIDATION;
-            }
-        }
-    };
-}
-
 settings_and_flipped! {
     Tagged, TaggedFlipped {
         type Handle = JobletPtr;
     }
-}
-
-/// Runs every `fn name<S>()` with the default settings and with the flipped ones.
-macro_rules! settings_tests {
-    ([$defaults:ident, $flipped:ident] $($name:ident),* $(,)?) => {
-        $(
-            mod $name {
-                #[test]
-                fn defaults() {
-                    super::$name::<super::$defaults>();
-                }
-
-                #[test]
-                fn flipped() {
-                    super::$name::<super::$flipped>();
-                }
-            }
-        )*
-    };
 }
 
 settings_tests! {
@@ -117,18 +78,8 @@ fn index_with_tag(joblets: &Joblets, joblet: JobletPtr) -> u32 {
     index
 }
 
-fn assert_each_removed_once(mut removed: Vec<u32>, num_joblets: u32) {
-    assert_eq!(removed.len(), num_joblets as usize, "removed joblets");
-
-    removed.sort_unstable();
-    assert!(
-        removed.into_iter().eq(0..num_joblets),
-        "a joblet came back twice, and another one never"
-    );
-}
-
 /// Drains the tree, and checks that every joblet comes back once, with its tag.
-fn drain<S: TaggedSettings>(
+fn drain_with_tags<S: TaggedSettings>(
     tree: &TaggedTree<S>,
     context: &mut ThreadContext<'_, NUM_PRIORITIES, S>,
     joblets: &Joblets,
@@ -137,7 +88,7 @@ fn drain<S: TaggedSettings>(
         .map(|joblet| index_with_tag(joblets, joblet))
         .collect();
 
-    assert_each_removed_once(removed, joblets.len());
+    assert_each_removed_once(removed, 0..joblets.len());
 }
 
 #[test]
@@ -166,7 +117,7 @@ fn returns_each_joblet_with_its_tag<S: TaggedSettings>() {
         add(&tree, &mut context, tagged(&joblets, index), priority);
     }
 
-    drain(&tree, &mut context, &joblets);
+    drain_with_tags(&tree, &mut context, &joblets);
     assert_eq!(tree.stats().num_total_joblets, 0);
 }
 
@@ -192,7 +143,7 @@ fn returns_each_joblet_with_its_tag_from_a_masked_removal<S: TaggedSettings>() {
     .map(|joblet| index_with_tag(&joblets, joblet))
     .collect();
 
-    assert_each_removed_once(removed, NUM_TEST_JOBLETS);
+    assert_each_removed_once(removed, 0..NUM_TEST_JOBLETS);
 }
 
 fn returns_each_joblet_of_a_batch_with_its_tag<S: TaggedSettings>() {
@@ -212,7 +163,7 @@ fn returns_each_joblet_of_a_batch_with_its_tag<S: TaggedSettings>() {
         add_batch(&tree, &mut context, batch, priority);
     }
 
-    drain(&tree, &mut context, &joblets);
+    drain_with_tags(&tree, &mut context, &joblets);
 }
 
 fn keeps_the_tags_of_spilled_and_evicted_joblets<S: TaggedSettings>() {
@@ -248,12 +199,9 @@ fn keeps_the_tags_of_spilled_and_evicted_joblets<S: TaggedSettings>() {
     );
     assert_eq!(stats.num_total_joblets, joblets.len());
 
-    drain(&tree, &mut context, &joblets);
+    drain_with_tags(&tree, &mut context, &joblets);
 
-    let stats = flushed_stats(&tree, &mut [&mut context]);
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
+    assert_empty(&tree, [&mut context]);
 }
 
 fn keeps_the_tags_of_spilled_joblets_that_a_boost_moves<S: TaggedSettings>() {
@@ -279,18 +227,7 @@ fn keeps_the_tags_of_spilled_joblets_that_a_boost_moves<S: TaggedSettings>() {
     // The budget covers more than the residents, so the boost also relinks a part of the spill list.
     assert!(tree.boost_n(&mut boost_context, num_resident + 100) > num_resident);
 
-    drain(&tree, &mut context, &joblets);
-}
-
-/// Sets the flag when the thread that holds it panics, so that the others stop to wait for its removals.
-struct AbortOnPanic<'a>(&'a AtomicBool);
-
-impl Drop for AbortOnPanic<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
+    drain_with_tags(&tree, &mut context, &joblets);
 }
 
 fn keeps_the_tags_of_joblets_that_a_bulk_steal_moves<S: TaggedSettings>() {
@@ -318,14 +255,11 @@ fn keeps_the_tags_of_joblets_that_a_bulk_steal_moves<S: TaggedSettings>() {
     let is_aborted = AtomicBool::new(false);
 
     let steal = |subtree_index| {
-        let _abort_on_panic = AbortOnPanic(&is_aborted);
+        let _stop_on_panic = StopOnPanic(&is_aborted);
         let mut context = ThreadContext::with_subtree(&tree, subtree_index);
         let mut removed = Vec::new();
 
-        num_ready.fetch_add(1, Ordering::Release);
-        while num_ready.load(Ordering::Acquire) != NUM_THIEVES {
-            std::thread::yield_now();
-        }
+        wait_for_all(&num_ready, NUM_THIEVES);
 
         while num_removed.load(Ordering::Acquire) != num_joblets
             && !is_aborted.load(Ordering::Relaxed)
@@ -354,5 +288,5 @@ fn keeps_the_tags_of_joblets_that_a_bulk_steal_moves<S: TaggedSettings>() {
             .collect()
     });
 
-    assert_each_removed_once(removed, num_joblets);
+    assert_each_removed_once(removed, 0..num_joblets);
 }

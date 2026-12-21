@@ -25,10 +25,14 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 use std::time::Instant;
 
-use common::{Joblets, NUM_PRIORITIES, add, flushed_stats, num_accounted_entries, panics};
+use common::{
+    Joblets, NUM_PRIORITIES, Random, StopOnPanic, add, add_range, assert_each_removed_once,
+    assert_empty, flushed_stats, num_accounted_entries, panics, settings_and_flipped,
+    settings_tests, wait_for_all,
+};
 use joblet::{
     BoostContext, IdleMask, IdleWake, Joblet, JobletPtr, MultiDomain, NoIdleWake, ThreadContext,
-    Tree, TreeSettings, tree_settings,
+    Tree, TreeSettings,
 };
 
 /// Settings with several domains, without tags and idle wakes.
@@ -40,29 +44,6 @@ trait MultiSettings:
 impl<S> MultiSettings for S where
     S: TreeSettings<Topology = MultiDomain, Handle = NonNull<Joblet>, IdleWake = NoIdleWake>
 {
-}
-
-/// Declares settings with the defaults, and the same settings with every option flipped.
-macro_rules! settings_and_flipped {
-    ($name:ident, $flipped:ident { $($body:tt)* }) => {
-        tree_settings! {
-            struct $name { $($body)* }
-        }
-        tree_settings! {
-            struct $flipped {
-                $($body)*
-                const FREE_ENTRY_RELEASE_CACHE: bool = false;
-                const FREE_ENTRY_CACHE_BY_POINTER: bool =
-                    !<common::Defaults as TreeSettings>::FREE_ENTRY_CACHE_BY_POINTER;
-                const DEFER_CACHED_LEAF_CLEAR: bool = false;
-                const SPLIT_DRAIN: bool = false;
-                const RELAXED_PRIORITY_WALK: bool =
-                    !<common::Defaults as TreeSettings>::RELAXED_PRIORITY_WALK;
-                const CONTEXT_VALIDATION: joblet::ContextValidation =
-                    <common::NoValidateContext as TreeSettings>::CONTEXT_VALIDATION;
-            }
-        }
-    };
 }
 
 settings_and_flipped! {
@@ -99,25 +80,6 @@ settings_and_flipped! {
         type Topology = MultiDomain;
         type IdleWake = IdleWake;
     }
-}
-
-/// Runs every `fn name<S>()` with the default settings and with the flipped ones.
-macro_rules! settings_tests {
-    ([$defaults:ident, $flipped:ident] $($name:ident),* $(,)?) => {
-        $(
-            mod $name {
-                #[test]
-                fn defaults() {
-                    super::$name::<super::$defaults>();
-                }
-
-                #[test]
-                fn flipped() {
-                    super::$name::<super::$flipped>();
-                }
-            }
-        )*
-    };
 }
 
 settings_tests! {
@@ -189,15 +151,6 @@ fn remove_all<T>(num_joblets: u32, mut remove: impl FnMut() -> Option<T>) -> Vec
     (0..num_joblets)
         .map_while(|_| (0..16).find_map(|_| remove()))
         .collect()
-}
-
-/// Checks that the tree is empty, and that every entry came back.
-fn assert_recovered<S: MultiSettings>(tree: &MultiTree<S>, contexts: &mut [MultiContext<'_, S>]) {
-    let stats = flushed_stats(tree, &mut contexts.iter_mut().collect::<Vec<_>>());
-
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
 }
 
 /// Checks that the tree has these domains, with consecutive subtrees.
@@ -365,7 +318,7 @@ fn removes_in_priority_order_across_domains<S: MultiSettings>() {
             .is_sorted()
     );
 
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 }
 
 fn borrows_free_entries_from_other_domains_before_it_spills<S: MultiSettings>() {
@@ -376,18 +329,14 @@ fn borrows_free_entries_from_other_domains_before_it_spills<S: MultiSettings>() 
     // One context fills the whole tree: it borrows from its own domain first, and then from the other one.
     let mut adder = MultiContext::with_subtree(&tree, 4);
 
-    for index in 0..capacity {
-        add(&tree, &mut adder, joblets.get(index), 1);
-    }
+    add_range(&tree, &mut adder, &joblets, 0..capacity, 1_u32);
 
     let stats = flushed_stats(&tree, &mut [&mut adder]);
     assert_eq!(stats.num_total_joblets, capacity);
     assert_eq!(stats.num_spilled_joblets, 0);
     assert_eq!(stats.num_free_entries, 0);
 
-    for index in capacity..joblets.len() {
-        add(&tree, &mut adder, joblets.get(index), 1);
-    }
+    add_range(&tree, &mut adder, &joblets, capacity..joblets.len(), 1_u32);
 
     let stats = tree.stats();
     assert_eq!(stats.num_total_joblets, joblets.len());
@@ -397,14 +346,12 @@ fn borrows_free_entries_from_other_domains_before_it_spills<S: MultiSettings>() 
     let mut contexts = [adder, MultiContext::with_subtree(&tree, 0)];
     let removed = remove_all(joblets.len(), || tree.try_remove(&mut contexts[1]));
     assert_eq!(removed.len(), joblets.len() as usize);
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 
     // Every entry has to be within reach again.
     let [mut adder, mut taker] = contexts;
 
-    for index in 0..capacity {
-        add(&tree, &mut taker, joblets.get(index), 0);
-    }
+    add_range(&tree, &mut taker, &joblets, 0..capacity, 0_u32);
 
     let stats = flushed_stats(&tree, &mut [&mut taker]);
     assert_eq!(stats.num_spilled_joblets, 0);
@@ -447,7 +394,7 @@ fn evicts_and_spills_when_full_and_hands_every_joblet_back<S: MultiSettings>() {
         .count();
     assert_eq!(num_low, capacity as usize);
 
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 }
 
 fn limits_a_masked_removal_to_the_domains_of_its_steal_mask<S: MultiSettings>() {
@@ -507,9 +454,7 @@ fn takes_spilled_work_in_a_masked_removal<S: MultiSettings>() {
     let joblets = Joblets::new(tree.capacity() * 2);
     let mut contexts = [3, 0].map(|index| MultiContext::with_subtree(&tree, index));
 
-    for index in 0..joblets.len() {
-        add(&tree, &mut contexts[0], joblets.get(index), 1);
-    }
+    add_range(&tree, &mut contexts[0], &joblets, 0..joblets.len(), 1_u32);
     assert_ne!(tree.stats().num_spilled_joblets, 0);
 
     let mut take_all = |num_joblets, steal_mask| {
@@ -529,7 +474,7 @@ fn takes_spilled_work_in_a_masked_removal<S: MultiSettings>() {
     let num_left = joblets.len() - num_removed;
     assert_eq!(take_all(num_left, 1 << 1), num_left);
 
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 }
 
 fn answers_contains_below_across_domains<S: MultiSettings>() {
@@ -591,7 +536,7 @@ fn raises_resident_and_spilled_joblets_with_boost_n<S: MultiSettings>() {
     let removed = remove_all(num_low, || tree.try_remove(&mut contexts[2]));
     assert_eq!(removed.len(), num_low as usize);
 
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 }
 
 fn walks_spilled_boost_cursor_across_domains_in_subtree_order<S: MultiSettings>() {
@@ -645,7 +590,7 @@ fn walks_spilled_boost_cursor_across_domains_in_subtree_order<S: MultiSettings>(
     let removed = remove_all(2, || tree.try_remove(&mut contexts[0]));
     assert_eq!(removed.len(), 2);
 
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 }
 
 fn serves_a_starved_priority_from_another_domain<S: MultiSettings>() {
@@ -767,19 +712,6 @@ where
     assert_eq!(tree.idle_mask(), IdleMask(0));
 }
 
-/// A small xorshift generator: the test only needs a mix that repeats.
-struct Random(u64);
-
-impl Random {
-    /// Returns a number below `bound`.
-    const fn below(&mut self, bound: u32) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 32) % bound as u64) as u32
-    }
-}
-
 /// A removal that overlaps no other call must find a joblet whenever there is one.
 ///
 /// The contexts leave stale bits behind in the home domain, so the walk has to look at every set bit of the top.
@@ -794,7 +726,7 @@ fn misses_no_work_when_no_other_call_runs<S: MultiSettings>() {
         .map(|context_index| MultiContext::with_subtree(&tree, context_index % 5))
         .collect();
 
-    let mut random = Random(5);
+    let mut random = Random::new(5);
     let mut free_joblets: Vec<_> = (0..joblets.len()).collect();
     let mut missed_steps = Vec::new();
 
@@ -820,7 +752,7 @@ fn misses_no_work_when_no_other_call_runs<S: MultiSettings>() {
         let is_add = (random.below(4) != 0) == is_filling;
 
         if is_add && let Some(index) = free_joblets.pop() {
-            let priority = random.below(NUM_PRIORITIES as u32);
+            let priority = random.priority();
             add(&tree, context, joblets.get(index), priority);
         } else if let Some(joblet) = tree.try_remove(context) {
             free_joblets.push(joblets.index_of(joblet));
@@ -837,7 +769,7 @@ fn misses_no_work_when_no_other_call_runs<S: MultiSettings>() {
 
     assert_eq!(missed_steps, []);
     assert_eq!(free_joblets.len(), joblets.len() as usize);
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 }
 
 /// The state that the threads of a stress test share.
@@ -861,10 +793,7 @@ impl<S: MultiSettings> Stress<'_, S> {
         let num_adds = self.joblets.len() / self.num_threads;
         let mut removed = Vec::new();
 
-        self.num_ready.fetch_add(1, Ordering::SeqCst);
-        while self.num_ready.load(Ordering::SeqCst) != self.num_threads {
-            std::thread::yield_now();
-        }
+        wait_for_all(&self.num_ready, self.num_threads);
 
         for index in 0..num_adds {
             let joblet = self.joblets.get(thread_index * num_adds + index);
@@ -920,17 +849,6 @@ impl<S: MultiSettings> Stress<'_, S> {
     }
 }
 
-/// Sets the flag when the thread that holds it panics, so that the others stop to wait for its removals.
-struct StopOnPanic<'a>(&'a AtomicBool);
-
-impl Drop for StopOnPanic<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
 /// Lets threads add and remove past the capacity of the tree, and checks that neither work nor a free entry got lost.
 ///
 /// Thread N binds to the subtree 2 * N, modulo their number. With as many threads as subtrees or fewer, and an even
@@ -960,7 +878,7 @@ fn check_concurrent_adds_and_removals_strand_nothing<S: MultiSettings>(
         is_stuck: AtomicBool::new(false),
     };
 
-    let mut removed = std::thread::scope(|scope| {
+    let removed = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..)
             .zip(&mut contexts)
             .map(|(thread_index, context)| {
@@ -980,22 +898,16 @@ fn check_concurrent_adds_and_removals_strand_nothing<S: MultiSettings>(
         "work is left that nobody finds"
     );
 
-    removed.sort_unstable();
-    assert!(
-        removed.into_iter().eq(0..joblets.len()),
-        "every joblet comes back once"
-    );
+    assert_each_removed_once(removed, 0..joblets.len());
 
-    assert_recovered(tree, &mut contexts);
+    assert_empty(tree, &mut contexts);
 
     // The statistics count entries whose subtree or domain lost its free bit, but no add finds them: a refill by one
     // context spills then. It takes contexts of two domains, because one never looks at the top bit of its own.
     for refill_subtree_index in refill_subtree_indices {
         let mut refiller = MultiContext::with_subtree(tree, refill_subtree_index);
 
-        for index in 0..capacity {
-            add(tree, &mut refiller, joblets.get(index), 0);
-        }
+        add_range(tree, &mut refiller, &joblets, 0..capacity, 0_u32);
 
         let stats = flushed_stats(tree, &mut [&mut refiller]);
         assert_eq!(

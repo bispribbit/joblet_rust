@@ -26,7 +26,10 @@ mod common;
 use core::any::TypeId;
 use core::ptr::NonNull;
 
-use common::{Joblets, NUM_PRIORITIES, TestSettings, add, num_accounted_entries};
+use common::{
+    Joblets, NUM_PRIORITIES, TestSettings, add, add_range, assert_each_removed_once, assert_empty,
+    drain, drain_and_count, num_accounted_entries,
+};
 use joblet::{
     BoostContext, ContextValidation, DefaultSettings, FALSE_SHARING_SIZE, IdleMask, IdleWake,
     IdleWakeMode, Joblet, NoIdleWake, SingleDomain, ThreadContext, Tree, TreeSettings,
@@ -198,23 +201,19 @@ fn adds_and_removes<S: TestSettings>() {
     assert_eq!(stats.num_total_joblets, joblets.len());
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
-    let mut removed: Vec<_> = core::iter::from_fn(|| tree.try_remove(&mut context))
-        .map(|joblet| joblets.index_of(joblet))
-        .collect();
+    let removed = drain(&tree, &mut context, &joblets);
 
     assert!(removed.is_sorted_by_key(|index| index / NUM_PER_PRIORITY));
 
-    removed.sort_unstable();
-    assert!(removed.into_iter().eq(0..joblets.len()));
+    assert_each_removed_once(removed, 0..joblets.len());
 
     drop((context, other_context));
 
-    let stats = tree.stats();
-    assert_eq!(stats.num_total_joblets, 0);
     assert_eq!(
-        stats.num_free_entries,
+        tree.capacity(),
         2 * Tree::<NUM_PRIORITIES, S>::NUM_JOBLETS_PER_SUBTREE
     );
+    assert_empty(&tree, []);
 }
 
 fn boosts_and_removes<S: TestSettings>() {
@@ -228,9 +227,7 @@ fn boosts_and_removes<S: TestSettings>() {
     let mut context = ThreadContext::new(&tree);
     let mut boost_context = BoostContext::new(&tree);
 
-    for index in 0..num_low {
-        add(&tree, &mut context, joblets.get(index), LOW);
-    }
+    add_range(&tree, &mut context, &joblets, 0..num_low, LOW);
 
     // The low joblets now wait behind this one.
     add(&tree, &mut context, joblets.get(num_low), 0);
@@ -241,15 +238,11 @@ fn boosts_and_removes<S: TestSettings>() {
     let num_boosted: u32 = (0..8).map(|_| tree.boost_n(&mut boost_context, 16)).sum();
     assert_ne!(num_boosted, 0);
 
-    let num_removed = core::iter::from_fn(|| tree.try_remove(&mut context)).count();
-    assert_eq!(num_removed, joblets.len() as usize);
+    let num_removed = drain_and_count(&tree, &mut context);
+    assert_eq!(num_removed, joblets.len());
 
     drop(context);
-
-    let stats = tree.stats();
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
+    assert_empty(&tree, []);
 }
 
 #[test]

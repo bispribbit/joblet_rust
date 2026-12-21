@@ -20,7 +20,8 @@
 mod common;
 
 use common::{
-    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, panics, variant_tests,
+    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, drain_and_count, panics,
+    variant_tests,
 };
 use joblet::{BoostContext, Priority};
 
@@ -53,6 +54,6 @@ fn refuses_a_boost_context_of_another_tree<S: TestSettings>() {
     assert_eq!(tree.boost_n(&mut boost_context, 8), 2);
     assert_eq!(tree.stats().num_joblets, [0, 0, 3, 0]);
 
-    let num_removed = core::iter::from_fn(|| tree.try_remove(&mut context)).count();
+    let num_removed = drain_and_count(&tree, &mut context);
     assert_eq!(num_removed, 3);
 }

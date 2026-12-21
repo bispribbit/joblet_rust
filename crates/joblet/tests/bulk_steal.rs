@@ -19,14 +19,13 @@
 
 mod common;
 
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use common::{
-    Joblets, TestContext, TestSettings, TestTree, add, flushed_stats, num_accounted_entries,
-    variant_tests,
+    Joblets, Tally, TestContext, TestSettings, TestTree, add, add_range, assert_empty,
+    variant_tests, wait_for_all,
 };
-use joblet::{Joblet, Priority};
+use joblet::Priority;
 
 variant_tests! {
     moves_work_into_the_subtrees_of_the_thieves,
@@ -36,60 +35,6 @@ variant_tests! {
 
 /// Far above the number of leaves with work that a bulk steal asks for.
 const NUM_LEAVES: u32 = 64;
-
-/// Counts the removals of every joblet, from any thread.
-///
-/// Workers record what they see and the test checks it after they are done: a panic in one worker would leave the
-/// others waiting for its joblets forever.
-struct Tally<'joblets> {
-    joblets: &'joblets Joblets,
-    num_times_removed: Vec<AtomicU32>,
-    num_removed: AtomicU32,
-    num_unknown: AtomicU32,
-}
-
-impl<'joblets> Tally<'joblets> {
-    fn new(joblets: &'joblets Joblets) -> Self {
-        Self {
-            joblets,
-            num_times_removed: (0..joblets.len()).map(|_| AtomicU32::new(0)).collect(),
-            num_removed: AtomicU32::new(0),
-            num_unknown: AtomicU32::new(0),
-        }
-    }
-
-    fn record(&self, joblet: NonNull<Joblet>) {
-        let first = self.joblets.get(0).addr().get();
-        let index = joblet.addr().get().wrapping_sub(first) / size_of::<Joblet>();
-
-        self.num_times_removed
-            .get(index)
-            .unwrap_or(&self.num_unknown)
-            .fetch_add(1, Ordering::Relaxed);
-        self.num_removed.fetch_add(1, Ordering::Release);
-    }
-
-    fn num_removed(&self) -> u32 {
-        self.num_removed.load(Ordering::Acquire)
-    }
-
-    /// Checks that every joblet was removed once.
-    fn assert_complete(&self) {
-        let num_wrong = self
-            .num_times_removed
-            .iter()
-            .filter(|count| count.load(Ordering::Relaxed) != 1)
-            .count();
-
-        assert_eq!(
-            self.num_unknown.load(Ordering::Relaxed),
-            0,
-            "unknown joblets"
-        );
-        assert_eq!(num_wrong, 0, "joblets lost or removed twice");
-        assert_eq!(self.num_removed(), self.joblets.len(), "removed joblets");
-    }
-}
 
 /// Removes every joblet of the tally, with one thread per context.
 fn drain_with_thieves<S: TestSettings>(
@@ -105,13 +50,9 @@ fn drain_with_thieves<S: TestSettings>(
         for context in contexts {
             scope.spawn(move || {
                 // They start together, or the first one drains the tree alone.
-                num_ready.fetch_add(1, Ordering::Release);
+                wait_for_all(num_ready, num_thieves as u32);
 
-                while num_ready.load(Ordering::Acquire) as usize != num_thieves {
-                    std::thread::yield_now();
-                }
-
-                while tally.num_removed() < tally.joblets.len() {
+                while tally.num_removed() < tally.num_joblets() {
                     if let Some(joblet) = tree.try_remove(context) {
                         tally.record(joblet);
                     }
@@ -121,15 +62,6 @@ fn drain_with_thieves<S: TestSettings>(
     });
 }
 
-fn assert_empty<S: TestSettings>(tree: &TestTree<S>) {
-    let stats = tree.stats();
-
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
-    assert_eq!(num_accounted_entries(&stats), tree.capacity());
-}
-
 fn moves_work_into_the_subtrees_of_the_thieves<S: TestSettings>() {
     const NUM_THIEVES: u32 = 3;
 
@@ -137,14 +69,13 @@ fn moves_work_into_the_subtrees_of_the_thieves<S: TestSettings>() {
     let tree = TestTree::<S>::new(NUM_THIEVES + 1).unwrap();
     let mut producer = TestContext::with_subtree(&tree, 0);
 
-    for index in 0..joblets.len() {
-        add(
-            &tree,
-            &mut producer,
-            joblets.get(index),
-            Priority::Normal.into(),
-        );
-    }
+    add_range(
+        &tree,
+        &mut producer,
+        &joblets,
+        0..joblets.len(),
+        Priority::Normal,
+    );
 
     let mut thieves: Vec<_> = (1..=NUM_THIEVES)
         .map(|subtree_index| TestContext::with_subtree(&tree, subtree_index))
@@ -155,7 +86,7 @@ fn moves_work_into_the_subtrees_of_the_thieves<S: TestSettings>() {
     tally.assert_complete();
 
     drop((thieves, producer));
-    assert_empty(&tree);
+    assert_empty(&tree, []);
 }
 
 fn returns_what_it_cannot_seat<S: TestSettings>() {
@@ -182,14 +113,13 @@ fn returns_what_it_cannot_seat<S: TestSettings>() {
     assert_eq!(stats.num_spilled_joblets, 0);
 
     // More important than the work at home, so the thieves steal first.
-    for index in num_normal..joblets.len() {
-        add(
-            &tree,
-            &mut producer,
-            joblets.get(index),
-            Priority::High.into(),
-        );
-    }
+    add_range(
+        &tree,
+        &mut producer,
+        &joblets,
+        num_normal..joblets.len(),
+        Priority::High,
+    );
 
     let tally = Tally::new(&joblets);
 
@@ -197,7 +127,7 @@ fn returns_what_it_cannot_seat<S: TestSettings>() {
     tally.assert_complete();
 
     drop((thieves, producer));
-    assert_empty(&tree);
+    assert_empty(&tree, []);
 }
 
 fn strands_no_work_with_many_thieves<S: TestSettings>() {
@@ -231,33 +161,27 @@ fn strands_no_work_with_many_thieves<S: TestSettings>() {
         }
 
         for iteration in 1..=NUM_ITERATIONS {
-            for index in 0..NUM_JOBLETS {
-                add(
-                    &tree,
-                    &mut producer,
-                    joblets.get(index),
-                    Priority::Normal.into(),
-                );
-            }
+            add_range(
+                &tree,
+                &mut producer,
+                &joblets,
+                0..NUM_JOBLETS,
+                Priority::Normal,
+            );
 
             // Hangs if a bulk steal strands a joblet.
             while tally.num_removed() < iteration * NUM_JOBLETS {
                 std::thread::yield_now();
             }
 
-            num_wrong += tally
-                .num_times_removed
-                .iter()
-                .filter(|count| count.load(Ordering::Relaxed) != iteration)
-                .count();
+            num_wrong += tally.num_not_removed(iteration);
         }
 
         is_done.store(true, Ordering::Relaxed);
     });
 
     assert_eq!(num_wrong, 0);
-    assert_eq!(tally.num_unknown.load(Ordering::Relaxed), 0);
+    assert_eq!(tally.num_unknown(), 0);
 
-    flushed_stats(&tree, &mut [&mut producer]);
-    assert_empty(&tree);
+    assert_empty(&tree, [&mut producer]);
 }

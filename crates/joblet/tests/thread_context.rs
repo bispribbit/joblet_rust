@@ -22,13 +22,13 @@
 
 mod common;
 
-use core::any::TypeId;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use common::{
-    Joblets, NUM_PRIORITIES, NUM_TEST_JOBLETS, NoValidateContext, TestContext, TestSettings,
-    TestTree, add, add_batch, flushed_stats, num_accounted_entries, panics, variant_tests,
+    Joblets, NUM_PRIORITIES, NUM_TEST_JOBLETS, TestContext, TestSettings, TestTree, add, add_batch,
+    add_range, assert_each_removed_once, assert_empty, catches_foreign_contexts, flushed_stats,
+    panics, variant_tests,
 };
 use joblet::{HAS_ASSERT_CHECKS, Priority};
 
@@ -60,8 +60,7 @@ fn add_and_remove_one<S: TestSettings>(
 }
 
 fn context_of_another_tree_panics<S: TestSettings>() {
-    // Without the validation, only the assert checks catch this: in a release build it is undefined behavior.
-    if !HAS_ASSERT_CHECKS && TypeId::of::<S>() == TypeId::of::<NoValidateContext>() {
+    if !catches_foreign_contexts::<S>() {
         return;
     }
 
@@ -107,10 +106,13 @@ fn check_interleaved_removals<'tree, S: TestSettings>(
     mut second_context: TestContext<'tree, S>,
     joblets: &Joblets,
 ) {
-    for index in 0..NUM_LEAF_JOBLETS {
-        let joblet = joblets.get(index);
-        add(tree, &mut first_context, joblet, Priority::Normal.into());
-    }
+    add_range(
+        tree,
+        &mut first_context,
+        joblets,
+        0..NUM_LEAF_JOBLETS,
+        Priority::Normal,
+    );
 
     for index in (0..NUM_LEAF_JOBLETS).step_by(2) {
         let first_joblet = tree.try_remove(&mut first_context).unwrap();
@@ -202,20 +204,22 @@ fn registers_two_threads_at_one_index<S: TestSettings>() {
     // The same subtree and the same lane.
     let mut contexts = [(); 2].map(|()| TestContext::with_subtree(&tree, 1));
 
-    for index in 0..NUM_LEAF_JOBLETS {
-        let joblet = joblets.get(index);
-        add(&tree, &mut contexts[0], joblet, Priority::Normal.into());
-    }
+    add_range(
+        &tree,
+        &mut contexts[0],
+        &joblets,
+        0..NUM_LEAF_JOBLETS,
+        Priority::Normal,
+    );
 
-    let mut removed: Vec<_> = (0..NUM_LEAF_JOBLETS)
+    let removed = (0..NUM_LEAF_JOBLETS)
         .map(|index| {
             let joblet = tree.try_remove(&mut contexts[index as usize % 2]).unwrap();
             joblets.index_of(joblet)
         })
         .collect();
 
-    removed.sort_unstable();
-    assert!(removed.into_iter().eq(0..NUM_LEAF_JOBLETS));
+    assert_each_removed_once(removed, 0..NUM_LEAF_JOBLETS);
 
     drop(contexts);
     assert_eq!(tree.stats().num_total_joblets, 0);
@@ -295,10 +299,13 @@ fn two_threads_alias_one_subtree<S: TestSettings>() {
         // Fill the subtree: that takes every entry, so none was lost.
         main_context.flush();
 
-        for index in 0..capacity {
-            let joblet = refill.get(index);
-            add(&tree, &mut main_context, joblet, Priority::Normal.into());
-        }
+        add_range(
+            &tree,
+            &mut main_context,
+            &refill,
+            0..capacity,
+            Priority::Normal,
+        );
 
         let stats = tree.stats();
         assert_eq!(stats.num_total_joblets, capacity);
@@ -320,10 +327,7 @@ fn flush_returns_every_entry<S: TestSettings>() {
     assert!(tree.stats().num_free_entries < tree.capacity() - 1);
     assert_eq!(tree.try_remove(&mut context), Some(joblets.get(0)));
 
-    let stats = flushed_stats(&tree, &mut [&mut context]);
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
-    assert_eq!(num_accounted_entries(&stats), tree.capacity());
+    assert_empty(&tree, [&mut context]);
 
     // There is nothing left to return.
     let stats = flushed_stats(&tree, &mut [&mut context]);
@@ -340,9 +344,7 @@ fn drop_returns_every_entry<S: TestSettings>() {
         assert!(tree.stats().num_free_entries < tree.capacity());
     }
 
-    let stats = tree.stats();
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
+    assert_empty(&tree, []);
 }
 
 /// Port of "assert checks catch tree destruction with unflushed contexts". Only a leaked context can miss its flush.

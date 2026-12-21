@@ -21,8 +21,8 @@ use core::mem::MaybeUninit;
 use core::ptr;
 
 use common::{
-    Defaults, Joblets, TestContext, TestSettings, TestTree, add, num_accounted_entries,
-    variant_tests,
+    Defaults, Joblets, TestContext, TestSettings, TestTree, add, assert_each_removed_once, drain,
+    num_accounted_entries, variant_tests,
 };
 use joblet::{FALSE_SHARING_SIZE, Priority, Tree};
 use parking_lot::Mutex;
@@ -202,15 +202,6 @@ fn add_and_remove_single_threaded<S: TestSettings>() {
 fn two_trees_are_independent<S: TestSettings>() {
     const NUM_JOBLETS_PER_TREE: u32 = 8;
 
-    // `index_of` panics for the joblet of another tree.
-    let drain = |tree: &TestTree<S>, context: &mut TestContext<'_, S>, joblets: &Joblets| {
-        let mut removed: Vec<_> = core::iter::from_fn(|| tree.try_remove(context))
-            .map(|joblet| joblets.index_of(joblet))
-            .collect();
-        removed.sort_unstable();
-        assert!(removed.into_iter().eq(0..NUM_JOBLETS_PER_TREE));
-    };
-
     let first_joblets = Joblets::new(NUM_JOBLETS_PER_TREE);
     let second_joblets = Joblets::new(NUM_JOBLETS_PER_TREE);
 
@@ -249,7 +240,9 @@ fn two_trees_are_independent<S: TestSettings>() {
     assert_eq!(second_stats.num_total_joblets, NUM_JOBLETS_PER_TREE);
     assert_eq!(second_stats.num_joblets, [0, NUM_JOBLETS_PER_TREE, 0, 0]);
 
-    drain(&first_tree, &mut first_context, &first_joblets);
+    // `index_of` panics for the joblet of the other tree.
+    let removed = drain(&first_tree, &mut first_context, &first_joblets);
+    assert_each_removed_once(removed, 0..NUM_JOBLETS_PER_TREE);
     assert_eq!(first_tree.stats().num_total_joblets, 0);
     assert_eq!(second_tree.stats().num_total_joblets, NUM_JOBLETS_PER_TREE);
 
@@ -257,5 +250,6 @@ fn two_trees_are_independent<S: TestSettings>() {
     drop(first_tree);
 
     assert_eq!(second_tree.stats().num_total_joblets, NUM_JOBLETS_PER_TREE);
-    drain(&second_tree, &mut second_context, &second_joblets);
+    let removed = drain(&second_tree, &mut second_context, &second_joblets);
+    assert_each_removed_once(removed, 0..NUM_JOBLETS_PER_TREE);
 }

@@ -23,11 +23,10 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release, SeqCst},
     fence,
 };
-use core::time::Duration;
-use std::time::Instant;
 
 use common::{
-    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, flushed_stats, variant_tests,
+    HangDetector, JobPool, Joblets, NUM_PRIORITIES, OnDrop, Random, STRESS_LOCK, TestContext,
+    TestSettings, TestTree, add, flushed_stats, num_cores, variant_tests,
 };
 use joblet::{Joblet, Priority};
 use parking_lot::{Condvar, Mutex};
@@ -66,20 +65,6 @@ fn remove_foreground_once<S: TestSettings>(
     tree.try_remove_masked(context, FOREGROUND_MASK, TestTree::<S>::ALL_SUBTREES_MASK)
 }
 
-/// `SplitMix64`, in place of the Mersenne Twister of the C++ tests.
-struct Random(u64);
-
-impl Random {
-    /// Returns a number below `end`.
-    const fn below(&mut self, end: u32) -> u32 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-
-        ((mixed ^ (mixed >> 31)) % end as u64) as u32
-    }
-}
-
 /// Adds and removes at random on one thread, through nine contexts that share four subtrees and so trip over the
 /// stale bits of each other. With no other call in flight, a removal has no excuse to miss.
 ///
@@ -107,7 +92,7 @@ fn check_waves<S: TestSettings>(
     let mut priorities = vec![0; joblets.len() as usize];
     let mut num_in_tree = [0_u32; NUM_PRIORITIES];
 
-    let mut random = Random(seed);
+    let mut random = Random::new(seed);
     let mut num_missed = 0;
     let mut first_missed_step = None;
     let mut num_outside_mask = 0;
@@ -135,7 +120,7 @@ fn check_waves<S: TestSettings>(
         if (random.below(4) != 0) == is_filling
             && let Some(index) = free_joblets.pop()
         {
-            let priority = random.below(NUM_PRIORITIES as u32);
+            let priority = random.priority();
 
             add(&tree, context, joblets.get(index), priority);
             priorities[index as usize] = priority;
@@ -376,58 +361,6 @@ impl EventCount {
     }
 }
 
-/// Stops the workers when the producer is done, also when it panics: the scope would wait for them for ever.
-struct StopOnDrop<'a>(&'a EventCount);
-
-impl Drop for StopOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.stop();
-    }
-}
-
-struct Job {
-    /// How many descendants it has: a job of generation 2 adds one of generation 1 when it runs.
-    num_generations: AtomicU32,
-    priority: AtomicU32,
-}
-
-/// The jobs of a run, each used once, so that none is reused while the tree still holds it.
-struct JobPool {
-    joblets: Joblets,
-    jobs: Box<[Job]>,
-    num_used: AtomicU32,
-}
-
-impl JobPool {
-    fn new(num_jobs: u32) -> Self {
-        Self {
-            joblets: Joblets::new(num_jobs),
-            jobs: (0..num_jobs)
-                .map(|_| Job {
-                    num_generations: AtomicU32::new(0),
-                    priority: AtomicU32::new(0),
-                })
-                .collect(),
-            num_used: AtomicU32::new(0),
-        }
-    }
-
-    /// Takes a new job out of the pool. The add that follows publishes its fields.
-    fn take(&self, num_generations: u32, priority: u32) -> NonNull<Joblet> {
-        let index = self.num_used.fetch_add(1, Relaxed);
-        let job = &self.jobs[index as usize];
-
-        job.num_generations.store(num_generations, Relaxed);
-        job.priority.store(priority, Relaxed);
-
-        self.joblets.get(index)
-    }
-
-    fn job_of(&self, joblet: NonNull<Joblet>) -> &Job {
-        &self.jobs[self.joblets.index_of(joblet) as usize]
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
     /// Every worker sleeps, and this many jobs never ran.
@@ -435,8 +368,6 @@ enum Failure {
     /// Nothing got done for [`HANG_TIMEOUT`], with at least one worker awake.
     Hung { burst_index: usize },
 }
-
-const HANG_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Release builds run the bursts of the C++ tests. Debug builds run a third, which still overflow the tree twice.
 const DEBUG_DIVISOR: usize = if cfg!(debug_assertions) { 3 } else { 1 };
@@ -474,7 +405,7 @@ fn run_stress<S: TestSettings>(stress: &Stress) {
 
     let overflow_burst = NUM_SUBTREES * TestTree::<S>::NUM_JOBLETS_PER_SUBTREE * 5 / 4;
 
-    let mut random = Random(stress.seed);
+    let mut random = Random::new(stress.seed);
     let bursts: Vec<_> = (1..=stress.num_bursts)
         .map(|burst_number| {
             if burst_number.is_multiple_of(stress.overflow_burst_period) {
@@ -566,9 +497,7 @@ fn run_stress<S: TestSettings>(stress: &Stress) {
     };
 
     let wait_for_burst = |burst_index, num_expected| {
-        let mut deadline = Instant::now() + HANG_TIMEOUT;
-        let mut num_seen = 0;
-        let mut num_polls = 0_u32;
+        let mut hang_detector = HangDetector::new(&num_dispatched);
 
         while num_dispatched.load(Acquire) != num_expected {
             if event_count.every_worker_sleeps() {
@@ -583,19 +512,9 @@ fn run_stress<S: TestSettings>(stress: &Stress) {
                 }
             }
 
-            num_polls = num_polls.wrapping_add(1);
-            if num_polls.is_multiple_of(1024) {
-                let now = Instant::now();
-                let num_done = num_dispatched.load(Relaxed);
-
-                // Slow is fine: on a busy machine, the oversubscribed workers can take a while.
-                if num_done != num_seen {
-                    num_seen = num_done;
-                    deadline = now + HANG_TIMEOUT;
-                } else if now >= deadline {
-                    has_hung.store(true, Relaxed);
-                    return Err(Failure::Hung { burst_index });
-                }
+            if hang_detector.has_hung() {
+                has_hung.store(true, Relaxed);
+                return Err(Failure::Hung { burst_index });
             }
 
             if stress.yields {
@@ -607,7 +526,7 @@ fn run_stress<S: TestSettings>(stress: &Stress) {
     };
 
     let outcome = std::thread::scope(|scope| {
-        let _stop = StopOnDrop(&event_count);
+        let _stop = OnDrop(|| event_count.stop());
 
         for worker_index in 0..stress.num_workers {
             let work = &work;
@@ -643,12 +562,8 @@ fn run_stress<S: TestSettings>(stress: &Stress) {
     assert_eq!(num_outside_mask.into_inner(), 0);
 }
 
-/// One stress test at a time, as the C++ suite runs them: the variants would take the cores from each other, and the
-/// races with few workers need every thread on a core of its own.
-static STRESS_LOCK: Mutex<()> = Mutex::new(());
-
 fn num_oversubscribed_workers() -> usize {
-    std::thread::available_parallelism().map_or(8, |num_threads| num_threads.get() * 2)
+    num_cores() as usize * 2
 }
 
 fn strands_no_work_under_parked_workers<S: TestSettings>() {

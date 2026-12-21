@@ -18,8 +18,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 
 use common::{
-    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, flushed_stats,
-    num_accounted_entries, variant_tests,
+    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, add_range,
+    assert_each_removed_once, assert_empty, assert_full, drain, num_cores, variant_tests,
 };
 use joblet::Priority;
 
@@ -30,40 +30,6 @@ variant_tests! {
     fills_every_subtree,
     strands_no_free_entries_under_oversubscription,
     strands_no_free_subtrees_under_oversubscription,
-}
-
-/// Adds `num_joblets` joblets from `first_index` on, all at the same priority.
-fn add_range<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-    first_index: u32,
-    num_joblets: u32,
-) {
-    for index in first_index..first_index + num_joblets {
-        add(tree, context, joblets.get(index), Priority::Normal.into());
-    }
-}
-
-/// Drains the tree and checks that every joblet comes back once. A count alone would not show an entry that two joblets
-/// were stored into.
-fn drain_each_once<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-) {
-    let mut was_removed = vec![false; joblets.len() as usize];
-    let mut num_removed = 0;
-
-    while let Some(joblet) = tree.try_remove(context) {
-        let index = joblets.index_of(joblet);
-        let was_removed_before = core::mem::replace(&mut was_removed[index as usize], true);
-
-        assert!(!was_removed_before, "joblet {index} came back twice");
-        num_removed += 1;
-    }
-
-    assert_eq!(num_removed, joblets.len());
 }
 
 /// Empties a tree that no other thread uses, with a new context per subtree.
@@ -78,27 +44,12 @@ fn drain_from_every_subtree<S: TestSettings>(tree: &TestTree<S>) {
 
 /// Checks that the tree holds its capacity and nothing on the spill lists. The free masks of the leaves count the
 /// entries of a leaf that is hidden from the adds, so only this shows that every entry can be reached.
-fn assert_full<S: TestSettings>(tree: &TestTree<S>) {
-    let stats = tree.stats();
-
-    assert_eq!(stats.num_total_joblets, tree.capacity());
+fn assert_full_of_normal_work<S: TestSettings>(tree: &TestTree<S>) {
+    assert_full(tree, 0);
     assert_eq!(
-        stats.num_joblets[Priority::Normal as usize],
+        tree.stats().num_joblets[Priority::Normal as usize],
         tree.capacity()
     );
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, 0);
-    assert_eq!(num_accounted_entries(&stats), tree.capacity());
-}
-
-/// Flushes the context, the only one left, and checks that every entry is free.
-fn assert_empty<S: TestSettings>(tree: &TestTree<S>, context: &mut TestContext<'_, S>) {
-    let stats = flushed_stats(tree, &mut [context]);
-
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
-    assert_eq!(num_accounted_entries(&stats), tree.capacity());
 }
 
 fn exhaustion_single_threaded<S: TestSettings>() {
@@ -109,26 +60,32 @@ fn exhaustion_single_threaded<S: TestSettings>() {
     let tree = TestTree::<S>::new(1).unwrap();
     let mut context = TestContext::new(&tree);
 
-    add_range(&tree, &mut context, &joblets, 0, capacity);
+    add_range(&tree, &mut context, &joblets, 0..capacity, Priority::Normal);
     assert_eq!(tree.stats().num_subtrees, 1);
-    assert_full(&tree);
+    assert_full_of_normal_work(&tree);
 
-    add_range(&tree, &mut context, &joblets, capacity, 1);
+    add_range(
+        &tree,
+        &mut context,
+        &joblets,
+        capacity..capacity + 1,
+        Priority::Normal,
+    );
 
     let stats = tree.stats();
     assert_eq!(stats.num_total_joblets, capacity + 1);
     assert_eq!(stats.num_joblets[Priority::Normal as usize], capacity + 1);
     assert_eq!(stats.num_spilled_joblets, 1);
 
-    drain_each_once(&tree, &mut context, &joblets);
-    assert_empty(&tree, &mut context);
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..joblets.len());
+    assert_empty(&tree, [&mut context]);
 
     // Every entry can be reached again.
-    add_range(&tree, &mut context, &refill, 0, capacity);
-    assert_full(&tree);
+    add_range(&tree, &mut context, &refill, 0..capacity, Priority::Normal);
+    assert_full_of_normal_work(&tree);
 
-    drain_each_once(&tree, &mut context, &refill);
-    assert_empty(&tree, &mut context);
+    assert_each_removed_once(drain(&tree, &mut context, &refill), 0..refill.len());
+    assert_empty(&tree, [&mut context]);
 }
 
 fn integrity_multi_threaded<S: TestSettings>() {
@@ -173,12 +130,18 @@ fn integrity_multi_threaded<S: TestSettings>() {
         }
 
         assert_eq!(num_removed.into_inner(), capacity);
-        assert_empty(&tree, &mut main_context);
+        assert_empty(&tree, [&mut main_context]);
 
-        add_range(&tree, &mut main_context, &refill, 0, capacity);
-        assert_full(&tree);
+        add_range(
+            &tree,
+            &mut main_context,
+            &refill,
+            0..capacity,
+            Priority::Normal,
+        );
+        assert_full_of_normal_work(&tree);
 
-        drain_each_once(&tree, &mut main_context, &refill);
+        assert_each_removed_once(drain(&tree, &mut main_context, &refill), 0..refill.len());
     }
 }
 
@@ -195,15 +158,21 @@ fn borrows_free_entries_from_another_subtree<S: TestSettings>() {
         thread::scope(|scope| {
             scope.spawn(|| {
                 let mut context = TestContext::new(&tree);
-                add_range(&tree, &mut context, &joblets, 0, joblets.len());
+                add_range(
+                    &tree,
+                    &mut context,
+                    &joblets,
+                    0..joblets.len(),
+                    Priority::Normal,
+                );
             });
         });
 
         assert_eq!(tree.stats().num_subtrees, NUM_SUBTREES);
-        assert_full(&tree);
+        assert_full_of_normal_work(&tree);
 
-        drain_each_once(&tree, &mut main_context, &joblets);
-        assert_empty(&tree, &mut main_context);
+        assert_each_removed_once(drain(&tree, &mut main_context, &joblets), 0..joblets.len());
+        assert_empty(&tree, [&mut main_context]);
     }
 }
 
@@ -228,18 +197,18 @@ fn fills_every_subtree<S: TestSettings>() {
                         &tree,
                         &mut context,
                         &joblets,
-                        first_index,
-                        num_joblets_per_subtree,
+                        first_index..first_index + num_joblets_per_subtree,
+                        Priority::Normal,
                     );
                 });
             });
         }
 
         assert_eq!(tree.stats().num_subtrees, num_subtrees);
-        assert_full(&tree);
+        assert_full_of_normal_work(&tree);
 
-        drain_each_once(&tree, &mut main_context, &joblets);
-        assert_empty(&tree, &mut main_context);
+        assert_each_removed_once(drain(&tree, &mut main_context, &joblets), 0..joblets.len());
+        assert_empty(&tree, [&mut main_context]);
     }
 }
 
@@ -251,7 +220,7 @@ fn strands_no_free_entries_under_oversubscription<S: TestSettings>() {
     const NUM_ITERATIONS: u32 = 24;
 
     let num_joblets_per_subtree = TestTree::<S>::NUM_JOBLETS_PER_SUBTREE;
-    let num_threads = thread::available_parallelism().map_or(8, |count| count.get() as u32 * 2);
+    let num_threads = num_cores() * 2;
 
     for iteration in 0..NUM_ITERATIONS {
         let churned = Joblets::new(num_threads * NUM_CHURNS_PER_THREAD);
@@ -285,8 +254,9 @@ fn strands_no_free_entries_under_oversubscription<S: TestSettings>() {
                         tree,
                         &mut TestContext::new(tree),
                         refill,
-                        subtree_index * num_joblets_per_subtree,
-                        num_joblets_per_subtree,
+                        subtree_index * num_joblets_per_subtree
+                            ..(subtree_index + 1) * num_joblets_per_subtree,
+                        Priority::Normal,
                     );
                 });
             }
@@ -320,8 +290,7 @@ fn strands_no_free_subtrees_under_oversubscription<S: TestSettings>() {
     let num_joblets_per_subtree = TestTree::<S>::NUM_JOBLETS_PER_SUBTREE;
     let num_removals = num_joblets_per_subtree * 2;
     let max_borrow_lead = num_joblets_per_subtree;
-    let num_threads_per_side =
-        thread::available_parallelism().map_or(4, |count| count.get() as u32);
+    let num_threads_per_side = num_cores();
 
     let prefill = Joblets::new(2 * num_joblets_per_subtree);
     let borrowed = Joblets::new(num_removals);
@@ -338,8 +307,8 @@ fn strands_no_free_subtrees_under_oversubscription<S: TestSettings>() {
                 &tree,
                 &mut TestContext::with_subtree(&tree, subtree_index),
                 &prefill,
-                first_index,
-                num_joblets_per_subtree,
+                first_index..first_index + num_joblets_per_subtree,
+                Priority::Normal,
             );
         }
 
@@ -406,8 +375,8 @@ fn strands_no_free_subtrees_under_oversubscription<S: TestSettings>() {
             &tree,
             &mut TestContext::with_subtree(&tree, BORROWER_SUBTREE),
             &refill,
-            0,
-            refill.len(),
+            0..refill.len(),
+            Priority::Normal,
         );
 
         let stats = tree.stats();

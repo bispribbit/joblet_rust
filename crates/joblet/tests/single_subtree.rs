@@ -23,12 +23,13 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use common::{
-    Joblets, NUM_PRIORITIES, NUM_TEST_JOBLETS, TestTree, add, add_batch, flushed_stats,
-    num_accounted_entries,
+    Joblets, NUM_PRIORITIES, NUM_TEST_JOBLETS, Random, StopOnPanic, TestTree, add, add_batch,
+    add_range, assert_each_removed_once, assert_empty, drain_and_count, flushed_stats,
+    num_accounted_entries, settings_and_flipped, settings_tests, wait_for_all,
 };
 use joblet::{
     BoostContext, IdleMask, IdleWake, Joblet, JobletPtr, NoIdleWake, SingleSubtree, ThreadContext,
-    Tree, TreeSettings, tree_settings,
+    Tree, TreeSettings,
 };
 
 /// Settings with one subtree, without tags and idle wakes.
@@ -40,29 +41,6 @@ trait SingleSettings:
 impl<S> SingleSettings for S where
     S: TreeSettings<Topology = SingleSubtree, Handle = NonNull<Joblet>, IdleWake = NoIdleWake>
 {
-}
-
-/// Declares settings with the defaults, and the same settings with every option flipped.
-macro_rules! settings_and_flipped {
-    ($name:ident, $flipped:ident { $($body:tt)* }) => {
-        tree_settings! {
-            struct $name { $($body)* }
-        }
-        tree_settings! {
-            struct $flipped {
-                $($body)*
-                const FREE_ENTRY_RELEASE_CACHE: bool = false;
-                const FREE_ENTRY_CACHE_BY_POINTER: bool =
-                    !<common::Defaults as TreeSettings>::FREE_ENTRY_CACHE_BY_POINTER;
-                const DEFER_CACHED_LEAF_CLEAR: bool = false;
-                const SPLIT_DRAIN: bool = false;
-                const RELAXED_PRIORITY_WALK: bool =
-                    !<common::Defaults as TreeSettings>::RELAXED_PRIORITY_WALK;
-                const CONTEXT_VALIDATION: joblet::ContextValidation =
-                    <common::NoValidateContext as TreeSettings>::CONTEXT_VALIDATION;
-            }
-        }
-    };
 }
 
 settings_and_flipped! {
@@ -98,25 +76,6 @@ settings_and_flipped! {
         type Topology = SingleSubtree;
         type IdleWake = IdleWake;
     }
-}
-
-/// Runs every `fn name<S>()` with the default settings and with the flipped ones.
-macro_rules! settings_tests {
-    ([$defaults:ident, $flipped:ident] $($name:ident),* $(,)?) => {
-        $(
-            mod $name {
-                #[test]
-                fn defaults() {
-                    super::$name::<super::$defaults>();
-                }
-
-                #[test]
-                fn flipped() {
-                    super::$name::<super::$flipped>();
-                }
-            }
-        )*
-    };
 }
 
 settings_tests! {
@@ -181,31 +140,6 @@ fn remove_all<T>(num_joblets: u32, mut remove: impl FnMut() -> Option<T>) -> Vec
     removed
 }
 
-/// Checks that the tree is empty, and that every entry came back.
-fn assert_recovered<S: SingleSettings>(
-    tree: &SingleTree<S>,
-    contexts: &mut [SingleContext<'_, S>],
-) {
-    let stats = flushed_stats(tree, &mut contexts.iter_mut().collect::<Vec<_>>());
-
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
-}
-
-/// A small xorshift generator: the tests only need a mix that repeats.
-struct Random(u64);
-
-impl Random {
-    /// Returns a number below `bound`.
-    const fn below(&mut self, bound: u32) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 32) % bound as u64) as u32
-    }
-}
-
 fn builds_one_subtree_whatever_the_count<S: SingleSettings>() {
     const NUM_JOBLETS: u32 = 100;
 
@@ -239,20 +173,16 @@ fn builds_one_subtree_whatever_the_count<S: SingleSettings>() {
 
         let mut context = SingleContext::new(&tree);
 
-        for index in 0..NUM_JOBLETS {
-            add(&tree, &mut context, joblets.get(index), 2);
-        }
+        add_range(&tree, &mut context, &joblets, 0..NUM_JOBLETS, 2_u32);
 
-        let num_removed = core::iter::from_fn(|| tree.try_remove(&mut context)).count();
-        assert_eq!(num_removed, NUM_JOBLETS as usize);
+        let num_removed = drain_and_count(&tree, &mut context);
+        assert_eq!(num_removed, NUM_JOBLETS);
     }
 }
 
 fn removes_in_priority_order_with_aliased_contexts<S: SingleSettings>() {
-    let mut random = Random(7);
-    let priorities: Vec<_> = (0..NUM_TEST_JOBLETS)
-        .map(|_| random.below(NUM_PRIORITIES as u32))
-        .collect();
+    let mut random = Random::new(7);
+    let priorities: Vec<_> = (0..NUM_TEST_JOBLETS).map(|_| random.priority()).collect();
 
     let joblets = Joblets::new(NUM_TEST_JOBLETS);
     let tree = SingleTree::<S>::new(1).unwrap();
@@ -279,7 +209,7 @@ fn removes_in_priority_order_with_aliased_contexts<S: SingleSettings>() {
         assert_eq!(tree.try_remove(context), None);
     }
 
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 }
 
 fn takes_a_batch_and_hands_every_joblet_back<S: SingleSettings>() {
@@ -297,7 +227,7 @@ fn takes_a_batch_and_hands_every_joblet_back<S: SingleSettings>() {
     let mut context = SingleContext::new(&tree);
 
     for joblets in &joblets {
-        let batch: Vec<_> = (0..joblets.len()).map(|index| joblets.get(index)).collect();
+        let batch = joblets.pointers(0..joblets.len());
         add_batch(&tree, &mut context, &batch, 1);
 
         let mut removed: Vec<_> = core::iter::from_fn(|| tree.try_remove(&mut context)).collect();
@@ -305,7 +235,7 @@ fn takes_a_batch_and_hands_every_joblet_back<S: SingleSettings>() {
         assert_eq!(removed, batch);
     }
 
-    assert_recovered(&tree, &mut [context]);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn evicts_and_spills_when_full_and_hands_every_joblet_back<S: SingleSettings>() {
@@ -344,7 +274,7 @@ fn evicts_and_spills_when_full_and_hands_every_joblet_back<S: SingleSettings>() 
         .count();
     assert_eq!(num_low, capacity as usize);
 
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 }
 
 fn ignores_the_steal_mask_of_a_masked_removal<S: SingleSettings>() {
@@ -385,9 +315,7 @@ fn takes_spilled_work_in_a_masked_removal<S: SingleSettings>() {
     let tree = SingleTree::<S>::new(1).unwrap();
     let mut context = SingleContext::new(&tree);
 
-    for index in 0..joblets.len() {
-        add(&tree, &mut context, joblets.get(index), 1);
-    }
+    add_range(&tree, &mut context, &joblets, 0..joblets.len(), 1_u32);
     assert_ne!(tree.stats().num_spilled_joblets, 0);
 
     let removed = remove_all(joblets.len(), || {
@@ -395,7 +323,7 @@ fn takes_spilled_work_in_a_masked_removal<S: SingleSettings>() {
     });
     assert_eq!(removed.len(), joblets.len() as usize);
 
-    assert_recovered(&tree, &mut [context]);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn answers_contains_below_from_its_subtree_and_its_spill_counts<S: SingleSettings>() {
@@ -418,14 +346,12 @@ fn answers_contains_below_from_its_subtree_and_its_spill_counts<S: SingleSetting
     assert_eq!(tree.try_remove(&mut context), None);
     assert!(!tree.contains_below(3));
 
-    for index in 0..joblets.len() {
-        add(&tree, &mut context, joblets.get(index), 0);
-    }
+    add_range(&tree, &mut context, &joblets, 0..joblets.len(), 0_u32);
     assert_ne!(tree.stats().num_spilled_joblets, 0);
     assert!(tree.contains_below(1));
 
-    let num_removed = core::iter::from_fn(|| tree.try_remove(&mut context)).count();
-    assert_eq!(num_removed, joblets.len() as usize);
+    let num_removed = drain_and_count(&tree, &mut context);
+    assert_eq!(num_removed, joblets.len());
     assert!(!tree.contains_below(1));
 }
 
@@ -441,9 +367,7 @@ fn raises_resident_and_spilled_joblets_with_boost_n<S: SingleSettings>() {
     // A boost only raises work that waits behind more important work.
     add(&tree, &mut context, urgent, 0);
 
-    for index in 0..num_low {
-        add(&tree, &mut context, joblets.get(index), 3);
-    }
+    add_range(&tree, &mut context, &joblets, 0..num_low, 3_u32);
     assert_ne!(tree.stats().num_spilled_joblets, 0);
 
     for _ in 0..64 {
@@ -484,7 +408,7 @@ fn serves_a_starved_priority<S: SingleSettings>() {
         .count();
     assert!(num_starved >= 20);
 
-    let num_left = core::iter::from_fn(|| tree.try_remove(&mut context)).count();
+    let num_left = drain_and_count(&tree, &mut context);
     assert_eq!(num_left, 300);
 }
 
@@ -546,7 +470,7 @@ fn misses_no_work_when_no_other_call_runs<S: SingleSettings>() {
     let tree = SingleTree::<S>::new(1).unwrap();
     let mut contexts = [(); 5].map(|()| SingleContext::new(&tree));
 
-    let mut random = Random(3);
+    let mut random = Random::new(3);
     let mut free_joblets: Vec<_> = (0..joblets.len()).collect();
     let mut missed_steps = Vec::new();
 
@@ -572,7 +496,7 @@ fn misses_no_work_when_no_other_call_runs<S: SingleSettings>() {
         let is_add = (random.below(4) != 0) == is_filling;
 
         if is_add && let Some(index) = free_joblets.pop() {
-            let priority = random.below(NUM_PRIORITIES as u32);
+            let priority = random.priority();
             add(&tree, context, joblets.get(index), priority);
         } else if let Some(joblet) = tree.try_remove(context) {
             free_joblets.push(joblets.index_of(joblet));
@@ -589,18 +513,7 @@ fn misses_no_work_when_no_other_call_runs<S: SingleSettings>() {
 
     assert_eq!(missed_steps, []);
     assert_eq!(free_joblets.len(), joblets.len() as usize);
-    assert_recovered(&tree, &mut contexts);
-}
-
-/// Sets the flag when the thread that holds it panics, so that the others stop to wait for its removals.
-struct AbortOnPanic<'a>(&'a AtomicBool);
-
-impl Drop for AbortOnPanic<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
+    assert_empty(&tree, &mut contexts);
 }
 
 /// Four threads add and remove past the capacity of the only subtree, so that their evictions and spills race.
@@ -618,7 +531,7 @@ fn hands_every_joblet_back_under_concurrent_adds_and_removals<S: SingleSettings>
     let is_aborted = AtomicBool::new(false);
 
     let work = |thread_index, context: &mut SingleContext<'_, S>| {
-        let _abort_on_panic = AbortOnPanic(&is_aborted);
+        let _stop_on_panic = StopOnPanic(&is_aborted);
         let mut removed = Vec::new();
 
         let mut try_take = |context: &mut SingleContext<'_, S>| {
@@ -632,10 +545,7 @@ fn hands_every_joblet_back_under_concurrent_adds_and_removals<S: SingleSettings>
             joblet.is_some()
         };
 
-        num_ready.fetch_add(1, Ordering::SeqCst);
-        while num_ready.load(Ordering::SeqCst) != NUM_THREADS {
-            std::thread::yield_now();
-        }
+        wait_for_all(&num_ready, NUM_THREADS);
 
         for index in 0..num_joblets_per_thread {
             let joblet = joblets.get(thread_index * num_joblets_per_thread + index);
@@ -659,7 +569,7 @@ fn hands_every_joblet_back_under_concurrent_adds_and_removals<S: SingleSettings>
 
     let mut contexts = [(); NUM_THREADS as usize].map(|()| SingleContext::new(&tree));
 
-    let mut removed = std::thread::scope(|scope| {
+    let removed = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..)
             .zip(&mut contexts)
             .map(|(thread_index, context)| {
@@ -674,11 +584,7 @@ fn hands_every_joblet_back_under_concurrent_adds_and_removals<S: SingleSettings>
             .collect::<Vec<_>>()
     });
 
-    removed.sort_unstable();
-    assert!(
-        removed.into_iter().eq(0..num_joblets),
-        "every joblet comes back once"
-    );
+    assert_each_removed_once(removed, 0..num_joblets);
 
-    assert_recovered(&tree, &mut contexts);
+    assert_empty(&tree, &mut contexts);
 }

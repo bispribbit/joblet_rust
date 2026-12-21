@@ -19,10 +19,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::ScopedJoinHandle;
 
 use common::{
-    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, flushed_stats,
-    num_accounted_entries, variant_tests,
+    Joblets, NUM_PRIORITIES, Random, TestContext, TestSettings, TestTree, add, add_range,
+    assert_each_removed_once, assert_empty, drain, flushed_stats, num_accounted_entries,
+    variant_tests,
 };
-use joblet::{BoostContext, Joblet, Priority};
+use joblet::{BoostContext, Priority};
 
 variant_tests! {
     contains_below_is_strict,
@@ -35,38 +36,6 @@ variant_tests! {
     raises_spilled_joblets_after_the_resident_ones,
     reaches_the_spill_lists_while_residents_take_the_whole_budget,
     loses_no_joblet_against_concurrent_removals,
-}
-
-/// Adds the joblets of a range of indices at one priority.
-fn add_range<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-    indices: core::ops::Range<u32>,
-    priority: Priority,
-) {
-    for index in indices {
-        add(tree, context, joblets.get(index), priority.into());
-    }
-}
-
-/// Removes every joblet and returns their indices, in the order of the removals.
-fn drain<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-) -> Vec<u32> {
-    core::iter::from_fn(|| tree.try_remove(context))
-        .map(|joblet| joblets.index_of(joblet))
-        .collect()
-}
-
-fn assert_removed_once_each(mut removed: Vec<u32>, num_joblets: u32) {
-    removed.sort_unstable();
-    assert!(
-        removed.iter().copied().eq(0..num_joblets),
-        "a joblet was lost or removed twice"
-    );
 }
 
 fn contains_below_is_strict<S: TestSettings>() {
@@ -118,7 +87,7 @@ fn nothing_to_boost_without_more_important_work<S: TestSettings>() {
     assert_eq!(stats.num_joblets, [0, 0, 0, 100]);
     assert_eq!(stats.num_total_joblets, 100);
 
-    assert_removed_once_each(drain(&tree, &mut context, &joblets), 100);
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..100);
 }
 
 fn raises_a_waiting_priority_by_one<S: TestSettings>() {
@@ -141,7 +110,7 @@ fn raises_a_waiting_priority_by_one<S: TestSettings>() {
     let stats = flushed_stats(&tree, &mut [&mut context]);
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
-    assert_removed_once_each(drain(&tree, &mut context, &joblets), 15);
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..15);
 }
 
 fn raises_one_priority_per_call_and_never_to_realtime<S: TestSettings>() {
@@ -167,7 +136,7 @@ fn raises_one_priority_per_call_and_never_to_realtime<S: TestSettings>() {
 
     let removed = drain(&tree, &mut context, &joblets);
     assert_eq!(removed[0], 0);
-    assert_removed_once_each(removed, 1 + 3 + 7 + 11);
+    assert_each_removed_once(removed, 0..joblets.len());
 }
 
 fn boosted_joblets_keep_their_entries<S: TestSettings>() {
@@ -198,7 +167,7 @@ fn boosted_joblets_keep_their_entries<S: TestSettings>() {
     assert_eq!(tree.stats().num_joblets, [0, 0, 0, 5]);
 
     removed.extend(drain(&tree, &mut context, &joblets));
-    assert_removed_once_each(removed, NORMAL + 1);
+    assert_each_removed_once(removed, 0..NORMAL + 1);
 }
 
 // The next two tests boost one joblet per turn, remove it, and add it back as low. The flush before the add returns
@@ -256,7 +225,7 @@ fn visits_every_joblet_before_it_visits_one_twice<S: TestSettings>() {
     }
 
     assert_eq!(num_boosts, vec![1; num_low as usize]);
-    assert_removed_once_each(drain(&tree, &mut context, &joblets), num_low + 1);
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..num_low + 1);
 }
 
 fn moves_on_to_the_next_subtree<S: TestSettings>() {
@@ -309,7 +278,7 @@ fn moves_on_to_the_next_subtree<S: TestSettings>() {
     }
 
     assert_eq!(num_boosts, vec![1; num_low as usize]);
-    assert_removed_once_each(drain(&tree, &mut contexts[0], &joblets), num_low + 1);
+    assert_each_removed_once(drain(&tree, &mut contexts[0], &joblets), 0..num_low + 1);
 }
 
 fn raises_spilled_joblets_after_the_resident_ones<S: TestSettings>() {
@@ -351,12 +320,9 @@ fn raises_spilled_joblets_after_the_resident_ones<S: TestSettings>() {
     assert_eq!(stats.num_total_joblets, num_low + 1);
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
-    assert_removed_once_each(drain(&tree, &mut context, &joblets), num_low + 1);
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..num_low + 1);
 
-    let stats = flushed_stats(&tree, &mut [&mut context]);
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
+    assert_empty(&tree, [&mut context]);
 }
 
 fn reaches_the_spill_lists_while_residents_take_the_whole_budget<S: TestSettings>() {
@@ -415,25 +381,9 @@ fn reaches_the_spill_lists_while_residents_take_the_whole_budget<S: TestSettings
         .count();
 
     assert_eq!(num_spilled_raised, BUDGET as usize);
-    assert_removed_once_each(removed, num_low + 1);
+    assert_each_removed_once(removed, 0..num_low + 1);
 
-    let stats = flushed_stats(&tree, &mut [&mut context]);
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
-}
-
-/// A xorshift generator: the C++ test draws its priorities from `std::mt19937`.
-struct RandomPriorities(u32);
-
-impl RandomPriorities {
-    const fn next(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-
-        (self.0 >> 16) % NUM_PRIORITIES as u32
-    }
+    assert_empty(&tree, [&mut context]);
 }
 
 fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
@@ -450,18 +400,18 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
     let mut contexts = [0, 1].map(|index| TestContext::with_subtree(&tree, index));
     let mut boost_context = BoostContext::new(&tree);
 
-    let mut priorities = RandomPriorities(1234);
+    let mut random = Random::new(1234);
 
     for index in 0..num_joblets {
         let context = &mut contexts[(index % NUM_WORKERS) as usize];
-        add(&tree, context, joblets.get(index), priorities.next());
+        add(&tree, context, joblets.get(index), random.priority());
     }
 
     let num_completed = AtomicU32::new(0);
     let num_unknown = AtomicU32::new(0);
     let has_boosted = AtomicBool::new(false);
 
-    let run_worker = |mut context: TestContext<'_, S>, mut priorities: RandomPriorities| {
+    let run_worker = |mut context: TestContext<'_, S>, mut random: Random| {
         // The workers must not finish before the heartbeat runs.
         while !has_boosted.load(Ordering::Acquire) {
             std::thread::yield_now();
@@ -472,13 +422,14 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
                 continue;
             };
 
-            let Some(num_runs) = num_runs.get(index_of_any(&joblets, joblet)) else {
+            let Some(index) = joblets.try_index_of(joblet) else {
+                // A panic would leave the other worker waiting for it forever.
                 num_unknown.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
 
-            if num_runs.fetch_add(1, Ordering::Relaxed) + 1 < NUM_ROUNDS {
-                add(&tree, &mut context, joblet, priorities.next());
+            if num_runs[index as usize].fetch_add(1, Ordering::Relaxed) + 1 < NUM_ROUNDS {
+                add(&tree, &mut context, joblet, random.priority());
             } else {
                 num_completed.fetch_add(1, Ordering::Relaxed);
             }
@@ -489,7 +440,7 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
     let num_boosted = std::thread::scope(|scope| {
         let workers: Vec<_> = (1..)
             .zip(contexts)
-            .map(|(seed, context)| scope.spawn(move || run_worker(context, RandomPriorities(seed))))
+            .map(|(seed, context)| scope.spawn(move || run_worker(context, Random::new(seed))))
             .collect();
 
         let mut num_boosted = 0;
@@ -511,19 +462,5 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
     );
     assert_ne!(num_boosted, 0);
 
-    let stats = tree.stats();
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(num_accounted_entries(&stats), tree.capacity());
-}
-
-/// Returns the index of a joblet, past the end for an address that is not one of `joblets`.
-///
-/// A worker counts such an address and goes on: a panic would leave the other workers waiting for it forever.
-fn index_of_any(joblets: &Joblets, joblet: core::ptr::NonNull<Joblet>) -> usize {
-    joblet
-        .addr()
-        .get()
-        .wrapping_sub(joblets.get(0).addr().get())
-        / size_of::<Joblet>()
+    assert_empty(&tree, []);
 }

@@ -17,10 +17,6 @@
     clippy::unwrap_used,
     reason = "generic test bodies, like the #[test] functions that these lints leave alone: a panic fails the test"
 )]
-#![expect(
-    unsafe_code,
-    reason = "settings that turn the validation of contexts off"
-)]
 
 mod common;
 
@@ -29,13 +25,15 @@ use core::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use core::time::Duration;
 use std::time::Instant;
 
-use common::{Joblets, NUM_PRIORITIES, TestContext, TestTree, add, add_batch, panics};
+use common::{
+    HANG_TIMEOUT, HangDetector, Job, JobPool, Joblets, NUM_PRIORITIES, OnDrop, Random, STRESS_LOCK,
+    TestContext, TestTree, add, add_batch, num_cores, panics, settings_and_flipped, settings_tests,
+};
 use joblet::{
-    BoostContext, ContextValidation, IdleMask, IdleWake, IdleWakeMode, Joblet, NoIdleWake,
-    Priority, SingleDomain, TreeSettings, tree_settings,
+    BoostContext, IdleMask, IdleWake, IdleWakeMode, Joblet, NoIdleWake, Priority, SingleDomain,
+    TreeSettings,
 };
 use parking_lot::{Condvar, Mutex};
 
@@ -49,44 +47,14 @@ impl<S> IdleSettings for S where
 {
 }
 
-tree_settings! {
-    struct Idle {
+settings_and_flipped! {
+    Idle, IdleFlipped {
         type IdleWake = IdleWake;
     }
 }
-tree_settings! {
-    struct IdleAllFlipped {
-        type IdleWake = IdleWake;
-        const FREE_ENTRY_RELEASE_CACHE: bool = false;
-        const FREE_ENTRY_CACHE_BY_POINTER: bool = !Idle::FREE_ENTRY_CACHE_BY_POINTER;
-        const DEFER_CACHED_LEAF_CLEAR: bool = false;
-        const SPLIT_DRAIN: bool = false;
-        const RELAXED_PRIORITY_WALK: bool = !Idle::RELAXED_PRIORITY_WALK;
-        // SAFETY: the test that hands a tree the context of another one does not run with these settings.
-        const CONTEXT_VALIDATION: ContextValidation = unsafe { ContextValidation::unchecked() };
-    }
-}
 
-/// Runs `fn name<S: IdleSettings>()` with the default settings, and with all of them flipped.
-macro_rules! idle_tests {
-    ($($name:ident),* $(,)?) => {
-        $(
-            mod $name {
-                #[test]
-                fn defaults() {
-                    super::$name::<super::Idle>();
-                }
-
-                #[test]
-                fn all_flipped() {
-                    super::$name::<super::IdleAllFlipped>();
-                }
-            }
-        )*
-    };
-}
-
-idle_tests! {
+settings_tests! {
+    [Idle, IdleFlipped]
     wakes_no_second_worker_of_a_subtree_that_has_one_awake,
     a_worker_that_hands_its_subtree_over_before_it_waits_lets_the_pool_finish,
     strands_no_work_under_workers_parked_on_the_idle_mask,
@@ -102,32 +70,6 @@ const _: () = assert!(IdleWake::IS_ENABLED && !NoIdleWake::IS_ENABLED);
 
 const NO_WORKER: IdleMask = IdleMask(0);
 const ALL_SUBTREES: u64 = u64::MAX;
-
-const HANG_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Runs a closure at the end of a scope, also when the scope panics: the workers would wait for ever for a producer
-/// that is gone.
-struct OnDrop<F: Fn()>(F);
-
-impl<F: Fn()> Drop for OnDrop<F> {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
-/// `SplitMix64`, in place of the Mersenne Twister of the C++ tests.
-struct Random(u64);
-
-impl Random {
-    /// Returns a number from `start` to `end`, both included.
-    const fn between(&mut self, start: u32, end: u32) -> u32 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-
-        start + ((mixed ^ (mixed >> 31)) % (end - start + 1) as u64) as u32
-    }
-}
 
 /// Where workers sleep until an add claims their subtree.
 ///
@@ -407,49 +349,6 @@ fn a_worker_that_hands_its_subtree_over_before_it_waits_lets_the_pool_finish<S: 
     assert_eq!(num_parents_done.into_inner(), NUM_PARENTS);
 }
 
-struct Job {
-    /// How many generations of descendants it adds when it runs.
-    num_generations: AtomicU32,
-    priority: AtomicU32,
-}
-
-/// The jobs of a run, each used once, so that none is reused while the tree still holds it.
-struct JobPool {
-    joblets: Joblets,
-    jobs: Box<[Job]>,
-    num_used: AtomicU32,
-}
-
-impl JobPool {
-    fn new(num_jobs: u32) -> Self {
-        Self {
-            joblets: Joblets::new(num_jobs),
-            jobs: (0..num_jobs)
-                .map(|_| Job {
-                    num_generations: AtomicU32::new(0),
-                    priority: AtomicU32::new(0),
-                })
-                .collect(),
-            num_used: AtomicU32::new(0),
-        }
-    }
-
-    /// Takes a new job out of the pool. The add that follows publishes its fields.
-    fn take(&self, num_generations: u32, priority: u32) -> NonNull<Joblet> {
-        let index = self.num_used.fetch_add(1, Relaxed);
-        let job = &self.jobs[index as usize];
-
-        job.num_generations.store(num_generations, Relaxed);
-        job.priority.store(priority, Relaxed);
-
-        self.joblets.get(index)
-    }
-
-    fn job_of(&self, joblet: NonNull<Joblet>) -> &Job {
-        &self.jobs[self.joblets.index_of(joblet) as usize]
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
     /// Every worker sleeps, and this many jobs never ran.
@@ -537,28 +436,16 @@ impl<S: IdleSettings> Pool<S> {
         is_finished: impl Fn() -> bool,
         find_failure: impl Fn() -> Option<Failure>,
     ) -> Result<(), Failure> {
-        let mut deadline = Instant::now() + HANG_TIMEOUT;
-        let mut num_seen = 0;
-        let mut num_polls = 0_u32;
+        let mut hang_detector = HangDetector::new(&self.num_dispatched);
 
         while !is_finished() {
             if let Some(failure) = find_failure() {
                 return Err(failure);
             }
 
-            num_polls = num_polls.wrapping_add(1);
-            if num_polls.is_multiple_of(1024) {
-                let now = Instant::now();
-                let num_done = self.num_dispatched.load(Relaxed);
-
-                // Slow is fine: on a busy machine, the oversubscribed workers can take a while.
-                if num_done != num_seen {
-                    num_seen = num_done;
-                    deadline = now + HANG_TIMEOUT;
-                } else if now >= deadline {
-                    self.has_hung.store(true, Relaxed);
-                    return Err(Failure::Hung);
-                }
+            if hang_detector.has_hung() {
+                self.has_hung.store(true, Relaxed);
+                return Err(Failure::Hung);
             }
 
             if yields {
@@ -605,10 +492,6 @@ impl<S: IdleSettings> Pool<S> {
     }
 }
 
-/// One stress test at a time, as the C++ suite runs them: they would take the cores from each other, and the races
-/// with few workers need every thread on a core of its own.
-static STRESS_LOCK: Mutex<()> = Mutex::new(());
-
 const MAX_SMALL_BURST: u32 = 8;
 
 /// More than the tree holds, so that some of it spills.
@@ -630,11 +513,10 @@ fn run_stress<S: IdleSettings>(
 
     let _guard = STRESS_LOCK.lock();
 
-    let num_oversubscribed =
-        std::thread::available_parallelism().map_or(8, |num_threads| num_threads.get() * 2);
+    let num_oversubscribed = num_cores() as usize * 2;
 
     for (seed, num_workers) in [1, 2, 3, 8, num_oversubscribed].into_iter().enumerate() {
-        let mut random = Random(seed as u64);
+        let mut random = Random::new(seed as u64);
         let bursts: Vec<_> = (0..num_bursts)
             .map(|burst_index| burst_size(burst_index, &mut random))
             .collect();
@@ -684,7 +566,7 @@ fn strands_no_work_under_workers_parked_on_the_idle_mask<S: IdleSettings>() {
         600,
         |burst_index, random| match burst_index % 300 {
             299 => overflow_burst::<S>(),
-            _ => random.between(1, MAX_SMALL_BURST),
+            _ => 1 + random.below(MAX_SMALL_BURST),
         },
         |pool, context, _, burst| {
             for index in 0..burst {
@@ -710,7 +592,7 @@ fn batch_add_strands_no_work_under_workers_parked_on_the_idle_mask<S: IdleSettin
             (149, _) => overflow_burst::<S>(),
             // More than a leaf.
             (_, 29) => S::NUM_JOBLETS_PER_LEAF_NODE + 32,
-            _ => random.between(1, MAX_SMALL_BURST),
+            _ => 1 + random.below(MAX_SMALL_BURST),
         },
         |pool, context, burst_index, burst| {
             let priority = burst_index as u32 % NUM_PRIORITIES as u32;
@@ -759,7 +641,7 @@ fn batch_add_returns_the_idle_mask_on_every_exit<S: IdleSettings>() {
     let num_resident = TestTree::<S>::NUM_JOBLETS_PER_SUBTREE as usize;
 
     let joblets = Joblets::new(num_resident as u32 + 16);
-    let jobs: Vec<_> = (0..joblets.len()).map(|index| joblets.get(index)).collect();
+    let jobs = joblets.pointers(0..joblets.len());
 
     let tree = TestTree::<S>::new(1).unwrap();
     let mut worker = TestContext::with_subtree(&tree, 0);
@@ -974,13 +856,13 @@ fn run_boost_stress<S: IdleSettings>(num_workers: usize, seed: u64) -> u64 {
     const NUM_BURSTS: usize = 200;
     const OVERFLOW_BURST_PERIOD: usize = 100;
 
-    let mut random = Random(seed);
+    let mut random = Random::new(seed);
     let bursts: Vec<_> = (1..=NUM_BURSTS)
         .map(|burst_number| {
             if burst_number.is_multiple_of(OVERFLOW_BURST_PERIOD) {
                 overflow_burst::<S>()
             } else {
-                random.between(2, 12)
+                2 + random.below(11)
             }
         })
         .collect();

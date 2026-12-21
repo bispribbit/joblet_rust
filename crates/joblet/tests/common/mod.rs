@@ -13,12 +13,21 @@
     reason = "every test crate compiles this module and uses a part of it"
 )]
 
+use core::any::TypeId;
+use core::ops::Range;
 use core::ptr::NonNull;
+use core::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
+use core::time::Duration;
+use std::time::Instant;
 
 use joblet::{
-    ContextValidation, IdleWakeMode, Joblet, NoIdleWake, SingleDomain, ThreadContext, Tree,
-    TreeSettings, TreeStats, tree_settings,
+    ContextValidation, HAS_ASSERT_CHECKS, IdleWakeMode, Joblet, NoIdleWake, SingleDomain,
+    ThreadContext, Tree, TreeSettings, TreeStats, tree_settings,
 };
+use parking_lot::Mutex;
 
 /// The settings that the common tests run with: the default topology, without tags and idle wakes.
 pub trait TestSettings:
@@ -138,6 +147,53 @@ macro_rules! variant_tests {
 
 pub(crate) use variant_tests;
 
+/// Declares settings with the defaults, and the same settings with every option flipped.
+macro_rules! settings_and_flipped {
+    ($name:ident, $flipped:ident { $($body:tt)* }) => {
+        joblet::tree_settings! {
+            struct $name { $($body)* }
+        }
+        joblet::tree_settings! {
+            struct $flipped {
+                $($body)*
+                const FREE_ENTRY_RELEASE_CACHE: bool = false;
+                const FREE_ENTRY_CACHE_BY_POINTER: bool =
+                    !<$crate::common::Defaults as joblet::TreeSettings>::FREE_ENTRY_CACHE_BY_POINTER;
+                const DEFER_CACHED_LEAF_CLEAR: bool = false;
+                const SPLIT_DRAIN: bool = false;
+                const RELAXED_PRIORITY_WALK: bool =
+                    !<$crate::common::Defaults as joblet::TreeSettings>::RELAXED_PRIORITY_WALK;
+                const CONTEXT_VALIDATION: joblet::ContextValidation =
+                    <$crate::common::NoValidateContext as joblet::TreeSettings>::CONTEXT_VALIDATION;
+            }
+        }
+    };
+}
+
+pub(crate) use settings_and_flipped;
+
+/// Runs every `fn name<S>()` with the default settings and with the flipped ones, as `name::defaults` and
+/// `name::flipped`. The settings come from [`settings_and_flipped!`].
+macro_rules! settings_tests {
+    ([$defaults:ident, $flipped:ident] $($name:ident),* $(,)?) => {
+        $(
+            mod $name {
+                #[test]
+                fn defaults() {
+                    super::$name::<super::$defaults>();
+                }
+
+                #[test]
+                fn flipped() {
+                    super::$name::<super::$flipped>();
+                }
+            }
+        )*
+    };
+}
+
+pub(crate) use settings_tests;
+
 /// The number of priorities of the common tests.
 pub const NUM_PRIORITIES: usize = 4;
 
@@ -184,16 +240,23 @@ impl Joblets {
         NonNull::from(&self.0[index as usize])
     }
 
-    /// Returns the index of a joblet that a tree returned. Panics if it is not one of these.
-    pub fn index_of(&self, joblet: NonNull<Joblet>) -> u32 {
+    /// Returns the pointers that a batch add takes.
+    pub fn pointers(&self, indices: Range<u32>) -> Vec<NonNull<Joblet>> {
+        indices.map(|index| self.get(index)).collect()
+    }
+
+    /// Returns the index of a joblet that a tree returned, or `None` if it is not one of these.
+    pub fn try_index_of(&self, joblet: NonNull<Joblet>) -> Option<u32> {
         let offset = joblet.as_ptr().addr().wrapping_sub(self.0.as_ptr().addr());
 
-        assert!(
-            offset < size_of_val(&*self.0) && offset.is_multiple_of(size_of::<Joblet>()),
-            "the tree returned a joblet that nobody added"
-        );
+        (offset < size_of_val(&*self.0) && offset.is_multiple_of(size_of::<Joblet>()))
+            .then_some((offset / size_of::<Joblet>()) as u32)
+    }
 
-        (offset / size_of::<Joblet>()) as u32
+    /// Returns the index of a joblet that a tree returned. Panics if it is not one of these.
+    pub fn index_of(&self, joblet: NonNull<Joblet>) -> u32 {
+        self.try_index_of(joblet)
+            .expect("the tree returned a joblet that nobody added")
     }
 }
 
@@ -225,4 +288,296 @@ pub fn add_batch<const N: usize, S: TreeSettings>(
 /// Runs `test`, and returns true if it panics.
 pub fn panics(test: impl FnOnce()) -> bool {
     std::panic::catch_unwind(core::panic::AssertUnwindSafe(test)).is_err()
+}
+
+/// Returns false for settings that let a context of another tree through: without the validation, only the assert checks
+/// catch it, and in a release build it is undefined behavior.
+pub fn catches_foreign_contexts<S: TreeSettings>() -> bool {
+    HAS_ASSERT_CHECKS || TypeId::of::<S>() != TypeId::of::<NoValidateContext>()
+}
+
+/// Adds a range of the joblets, all at the same priority.
+pub fn add_range<const N: usize, S: TreeSettings<Handle = NonNull<Joblet>>>(
+    tree: &Tree<N, S>,
+    context: &mut ThreadContext<'_, N, S>,
+    joblets: &Joblets,
+    indices: Range<u32>,
+    priority: impl Into<u32>,
+) {
+    let priority = priority.into();
+
+    for index in indices {
+        add(tree, context, joblets.get(index), priority);
+    }
+}
+
+/// Removes joblets until the first miss, and returns their indices in the order of the removals.
+pub fn drain<const N: usize, S: TreeSettings<Handle = NonNull<Joblet>>>(
+    tree: &Tree<N, S>,
+    context: &mut ThreadContext<'_, N, S>,
+    joblets: &Joblets,
+) -> Vec<u32> {
+    core::iter::from_fn(|| tree.try_remove(context))
+        .map(|joblet| joblets.index_of(joblet))
+        .collect()
+}
+
+/// Removes joblets until the first miss, and returns how many there were.
+pub fn drain_and_count<const N: usize, S: TreeSettings>(
+    tree: &Tree<N, S>,
+    context: &mut ThreadContext<'_, N, S>,
+) -> u32 {
+    core::iter::from_fn(|| tree.try_remove(context)).count() as u32
+}
+
+/// Checks that these are the indices of `expected`, once each, in any order.
+pub fn assert_each_removed_once(mut removed: Vec<u32>, expected: Range<u32>) {
+    assert_eq!(removed.len(), expected.len(), "removed joblets");
+
+    removed.sort_unstable();
+    assert!(
+        removed.into_iter().eq(expected),
+        "a joblet came back twice, and another one never"
+    );
+}
+
+/// Flushes the contexts, and checks that the tree is empty and that every entry came back.
+///
+/// The entries that a context caches do not count as free, so no other context may hold any.
+pub fn assert_empty<'context, 'tree: 'context, const N: usize, S: TreeSettings + 'context>(
+    tree: &Tree<N, S>,
+    contexts: impl IntoIterator<Item = &'context mut ThreadContext<'tree, N, S>>,
+) {
+    for context in contexts {
+        context.flush();
+    }
+
+    let stats = tree.stats();
+
+    assert_eq!(stats.num_total_joblets, 0, "joblets in the tree");
+    assert_eq!(stats.num_spilled_joblets, 0, "spilled joblets");
+    assert_eq!(stats.num_free_entries, tree.capacity(), "free entries");
+}
+
+/// Checks that every entry holds a joblet, and that `num_spilled` more wait on the spill lists.
+pub fn assert_full<const N: usize, S: TreeSettings>(tree: &Tree<N, S>, num_spilled: u32) {
+    let stats = tree.stats();
+
+    assert_eq!(
+        stats.num_total_joblets,
+        tree.capacity() + num_spilled,
+        "joblets in the tree"
+    );
+    assert_eq!(stats.num_spilled_joblets, num_spilled, "spilled joblets");
+    assert_eq!(stats.num_free_entries, 0, "free entries");
+}
+
+/// Counts the removals of every joblet, from any thread.
+///
+/// Workers record what they see and the test checks it after they are done: a panic in one worker would leave the
+/// others waiting for its joblets forever.
+pub struct Tally<'joblets> {
+    joblets: &'joblets Joblets,
+    num_times_removed: Vec<AtomicU32>,
+    num_removed: AtomicU32,
+    num_unknown: AtomicU32,
+}
+
+impl<'joblets> Tally<'joblets> {
+    pub fn new(joblets: &'joblets Joblets) -> Self {
+        Self {
+            joblets,
+            num_times_removed: (0..joblets.len()).map(|_| AtomicU32::new(0)).collect(),
+            num_removed: AtomicU32::new(0),
+            num_unknown: AtomicU32::new(0),
+        }
+    }
+
+    pub fn record(&self, joblet: NonNull<Joblet>) {
+        self.joblets
+            .try_index_of(joblet)
+            .map_or(&self.num_unknown, |index| {
+                &self.num_times_removed[index as usize]
+            })
+            .fetch_add(1, Relaxed);
+        self.num_removed.fetch_add(1, Release);
+    }
+
+    pub const fn num_joblets(&self) -> u32 {
+        self.joblets.len()
+    }
+
+    /// Returns the number of removals so far.
+    pub fn num_removed(&self) -> u32 {
+        self.num_removed.load(Acquire)
+    }
+
+    /// Returns the number of removals of joblets that nobody added.
+    pub fn num_unknown(&self) -> u32 {
+        self.num_unknown.load(Relaxed)
+    }
+
+    /// Returns how many joblets were not removed exactly `num_times`.
+    pub fn num_not_removed(&self, num_times: u32) -> usize {
+        self.num_times_removed
+            .iter()
+            .filter(|count| count.load(Relaxed) != num_times)
+            .count()
+    }
+
+    /// Checks that every joblet was removed once.
+    pub fn assert_complete(&self) {
+        assert_eq!(self.num_unknown(), 0, "unknown joblets");
+        assert_eq!(self.num_not_removed(1), 0, "joblets lost or removed twice");
+        assert_eq!(self.num_removed(), self.num_joblets(), "removed joblets");
+    }
+}
+
+/// A `SplitMix64` generator, in place of the `std::mt19937` of the C++ tests: they only need a mix that repeats.
+pub struct Random(u64);
+
+impl Random {
+    pub const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Returns a number below `end`.
+    pub const fn below(&mut self, end: u32) -> u32 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+
+        ((mixed ^ (mixed >> 31)) % end as u64) as u32
+    }
+
+    /// Returns a priority of the common tests.
+    pub const fn priority(&mut self) -> u32 {
+        self.below(NUM_PRIORITIES as u32)
+    }
+}
+
+/// Returns the number of hardware threads.
+pub fn num_cores() -> u32 {
+    std::thread::available_parallelism().map_or(4, |num_cores| num_cores.get() as u32)
+}
+
+/// Counts the calling thread as ready, and waits for the others, so that all of them start together.
+pub fn wait_for_all(num_ready: &AtomicU32, num_threads: u32) {
+    num_ready.fetch_add(1, AcqRel);
+
+    while num_ready.load(Acquire) != num_threads {
+        std::thread::yield_now();
+    }
+}
+
+/// Sets the flag when the thread that holds it panics, so that the others stop to wait for its removals.
+pub struct StopOnPanic<'a>(pub &'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Relaxed);
+        }
+    }
+}
+
+/// Runs a closure at the end of a scope, also when the scope panics: workers would wait for ever for a producer that is
+/// gone.
+pub struct OnDrop<F: Fn()>(pub F);
+
+impl<F: Fn()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// One stress test at a time, as the C++ suite runs them: they would take the cores from each other, and the races
+/// with few workers need every thread on a core of its own.
+pub static STRESS_LOCK: Mutex<()> = Mutex::new(());
+
+/// How long a test waits for the next sign of progress before it fails.
+pub const HANG_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tells a hang from slow progress, for a thread that polls a counter. Slow is fine: on a busy machine, oversubscribed
+/// workers can take a while.
+pub struct HangDetector<'a> {
+    num_done: &'a AtomicU32,
+    num_seen: u32,
+    num_polls: u32,
+    deadline: Instant,
+}
+
+impl<'a> HangDetector<'a> {
+    pub fn new(num_done: &'a AtomicU32) -> Self {
+        Self {
+            num_done,
+            num_seen: 0,
+            num_polls: 0,
+            deadline: Instant::now() + HANG_TIMEOUT,
+        }
+    }
+
+    /// Call it once per poll. Returns true when the counter stood still for [`HANG_TIMEOUT`].
+    pub fn has_hung(&mut self) -> bool {
+        self.num_polls = self.num_polls.wrapping_add(1);
+
+        // Reading the clock costs more than a poll, so do it rarely.
+        if !self.num_polls.is_multiple_of(1024) {
+            return false;
+        }
+
+        let now = Instant::now();
+        let num_done = self.num_done.load(Relaxed);
+
+        if num_done != self.num_seen {
+            self.num_seen = num_done;
+            self.deadline = now + HANG_TIMEOUT;
+        }
+
+        now >= self.deadline
+    }
+}
+
+/// What a joblet of a [`JobPool`] stands for.
+pub struct Job {
+    /// How many generations of descendants it adds when it runs.
+    pub num_generations: AtomicU32,
+    pub priority: AtomicU32,
+}
+
+/// The jobs of a run, each used once, so that none is reused while the tree still holds it.
+pub struct JobPool {
+    joblets: Joblets,
+    jobs: Box<[Job]>,
+    num_used: AtomicU32,
+}
+
+impl JobPool {
+    pub fn new(num_jobs: u32) -> Self {
+        Self {
+            joblets: Joblets::new(num_jobs),
+            jobs: (0..num_jobs)
+                .map(|_| Job {
+                    num_generations: AtomicU32::new(0),
+                    priority: AtomicU32::new(0),
+                })
+                .collect(),
+            num_used: AtomicU32::new(0),
+        }
+    }
+
+    /// Takes a new job out of the pool. The add that follows publishes its fields.
+    pub fn take(&self, num_generations: u32, priority: u32) -> NonNull<Joblet> {
+        let index = self.num_used.fetch_add(1, Relaxed);
+        let job = &self.jobs[index as usize];
+
+        job.num_generations.store(num_generations, Relaxed);
+        job.priority.store(priority, Relaxed);
+
+        self.joblets.get(index)
+    }
+
+    pub fn job_of(&self, joblet: NonNull<Joblet>) -> &Job {
+        &self.jobs[self.joblets.index_of(joblet) as usize]
+    }
 }

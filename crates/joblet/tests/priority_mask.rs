@@ -15,16 +15,13 @@ mod common;
 
 use core::ops::Range;
 use core::ptr::NonNull;
-use core::sync::atomic::{
-    AtomicU32,
-    Ordering::{AcqRel, Acquire, Relaxed},
-};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use core::time::Duration;
 use std::time::Instant;
 
 use common::{
-    Defaults, Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, flushed_stats,
-    panics, variant_tests,
+    Defaults, Joblets, NUM_PRIORITIES, Random, TestContext, TestSettings, TestTree, add,
+    assert_empty, panics, variant_tests, wait_for_all,
 };
 use joblet::{Joblet, Priority};
 
@@ -116,14 +113,6 @@ fn in_order(num_jobs: u32, priorities: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-fn assert_empty<S: TestSettings>(tree: &TestTree<S>, contexts: &mut [&mut TestContext<'_, S>]) {
-    let stats = flushed_stats(tree, contexts);
-
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
-}
-
 fn priority_mask_takes_only_the_priorities_it_holds_in_order<S: TestSettings>() {
     const NUM: u32 = 100;
 
@@ -159,7 +148,7 @@ fn priority_mask_takes_only_the_priorities_it_holds_in_order<S: TestSettings>() 
     );
     assert_eq!(tree.try_remove(&mut context), None);
 
-    assert_empty(&tree, &mut [&mut context]);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn priority_mask_takes_work_from_another_subtree_in_the_strict_order<S: TestSettings>() {
@@ -188,7 +177,7 @@ fn priority_mask_takes_work_from_another_subtree_in_the_strict_order<S: TestSett
         in_order(NUM, &[NORMAL])
     );
 
-    assert_empty(&tree, &mut [&mut context, &mut other_context]);
+    assert_empty(&tree, [&mut context, &mut other_context]);
 }
 
 fn priority_mask_reaches_another_subtree_after_its_own_subtree_empties<S: TestSettings>() {
@@ -226,7 +215,7 @@ fn priority_mask_reaches_another_subtree_after_its_own_subtree_empties<S: TestSe
     assert_eq!(num_misses, u32::from(S::DEFER_CACHED_LEAF_CLEAR));
     assert_eq!(remove(), None);
 
-    assert_empty(&tree, &mut [&mut context, &mut other_context]);
+    assert_empty(&tree, [&mut context, &mut other_context]);
 }
 
 fn priority_mask_takes_spilled_joblets_of_its_priorities_only<S: TestSettings>() {
@@ -267,7 +256,7 @@ fn priority_mask_takes_spilled_joblets_of_its_priorities_only<S: TestSettings>()
         in_order(num_resident, &[HIGH])
     );
 
-    assert_empty(&tree, &mut [&mut context]);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn steal_mask_takes_work_only_from_the_subtrees_it_holds<S: TestSettings>() {
@@ -318,7 +307,7 @@ fn steal_mask_takes_work_only_from_the_subtrees_it_holds<S: TestSettings>() {
 
     assert_empty(
         &tree,
-        &mut [
+        [
             &mut context,
             &mut high_context,
             &mut normal_context,
@@ -352,7 +341,7 @@ fn steal_mask_holds_a_call_back_while_the_work_outside_it_is_all_there_is<S: Tes
         );
     }
 
-    assert_empty(&tree, &mut [&mut context, &mut other_context]);
+    assert_empty(&tree, [&mut context, &mut other_context]);
 }
 
 fn steal_mask_takes_spilled_joblets_only_from_the_subtrees_it_holds<S: TestSettings>() {
@@ -391,7 +380,7 @@ fn steal_mask_takes_spilled_joblets_only_from_the_subtrees_it_holds<S: TestSetti
         in_order(num_resident, &[HIGH])
     );
 
-    assert_empty(&tree, &mut [&mut context, &mut other_context]);
+    assert_empty(&tree, [&mut context, &mut other_context]);
 }
 
 fn contains_and_contains_below_report_resident_and_spilled_work<S: TestSettings>() {
@@ -435,7 +424,7 @@ fn contains_and_contains_below_report_resident_and_spilled_work<S: TestSettings>
 
     while tree.try_remove(&mut other_context).is_some() {}
 
-    assert_empty(&tree, &mut [&mut context, &mut other_context]);
+    assert_empty(&tree, [&mut context, &mut other_context]);
     assert!(tree.is_empty());
 }
 
@@ -468,7 +457,7 @@ fn try_remove_final_clears_local_stale_bits_and_reaches_remote_work<S: TestSetti
         );
     }
 
-    assert_empty(&tree, &mut [&mut local_context, &mut remote_context]);
+    assert_empty(&tree, [&mut local_context, &mut remote_context]);
 }
 
 /// Only with the default settings: without the validation of contexts, a release build has no check to trip.
@@ -489,7 +478,7 @@ fn priority_mask_rejects_a_context_of_another_tree() {
         Some(NonNull::from(&joblet))
     );
 
-    assert_empty(&first_tree, &mut [&mut context]);
+    assert_empty(&first_tree, [&mut context]);
 }
 
 const NUM_STRESS_WORKERS: u32 = 4;
@@ -512,7 +501,7 @@ fn run_masked_workers<S: TestSettings>(masks: [(u32, u64); NUM_STRESS_WORKERS as
         .map(|worker_index| TestContext::with_subtree(&tree, worker_index))
         .collect();
 
-    let mut random = Random(1234);
+    let mut random = Random::new(1234);
     for index in 0..num_joblets {
         let context = &mut contexts[(index % NUM_STRESS_WORKERS) as usize];
         jobs.add(&tree, context, index..index + 1, random.priority());
@@ -525,14 +514,11 @@ fn run_masked_workers<S: TestSettings>(masks: [(u32, u64); NUM_STRESS_WORKERS as
     let deadline = Instant::now() + TIMEOUT;
 
     let work = |context: &mut TestContext<'_, S>, priority_mask: u32, steal_mask: u64| {
-        let mut random = Random(u64::from(context.subtree_index()) + 1);
+        let mut random = Random::new(u64::from(context.subtree_index()) + 1);
         let mut num_misses = 0_u32;
 
         // Start together, to contend from the first removal on.
-        num_ready.fetch_add(1, AcqRel);
-        while num_ready.load(Acquire) != NUM_STRESS_WORKERS {
-            std::thread::yield_now();
-        }
+        wait_for_all(&num_ready, NUM_STRESS_WORKERS);
 
         while num_completed.load(Relaxed) < num_joblets {
             let Some(joblet) = tree.try_remove_masked(context, priority_mask, steal_mask) else {
@@ -575,20 +561,7 @@ fn run_masked_workers<S: TestSettings>(masks: [(u32, u64); NUM_STRESS_WORKERS as
             .all(|num_runs| num_runs.into_inner() == NUM_ROUNDS)
     );
 
-    assert_empty(&tree, &mut []);
-}
-
-/// `SplitMix64`, in place of the Mersenne Twister of the C++ test.
-struct Random(u64);
-
-impl Random {
-    const fn priority(&mut self) -> u32 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-
-        ((mixed ^ (mixed >> 31)) % NUM_PRIORITIES as u64) as u32
-    }
+    assert_empty(&tree, []);
 }
 
 fn priority_masks_lose_no_joblet_against_concurrent_removals<S: TestSettings>() {

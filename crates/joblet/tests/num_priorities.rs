@@ -19,7 +19,10 @@ mod common;
 
 use core::ptr::NonNull;
 
-use common::{Joblets, TestSettings, add, add_batch, num_accounted_entries};
+use common::{
+    Joblets, TestSettings, add, add_batch, assert_each_removed_once, assert_empty, drain,
+    num_accounted_entries,
+};
 use joblet::{BoostContext, Joblet, MAX_PRIORITIES, ThreadContext, Tree};
 
 /// Runs `fn name<const N: usize, S: TestSettings>()` for a number of priorities, once per variant of the settings.
@@ -86,47 +89,6 @@ priority_count_tests! {
 
 const _: () = assert!(MAX_PRIORITIES > 8, "the counts above are all different");
 
-/// Drains the tree and returns the indices of the joblets in the order they came out. Each of `joblets` has to come
-/// back exactly once: with a single subtree and thread, a removal that finds nothing means that the tree is empty.
-fn drain<const N: usize, S: TestSettings>(
-    tree: &Tree<N, S>,
-    context: &mut ThreadContext<'_, N, S>,
-    joblets: &Joblets,
-) -> Vec<u32> {
-    let mut is_removed = vec![false; joblets.len() as usize];
-    let mut indices = Vec::new();
-
-    while let Some(joblet) = tree.try_remove(context) {
-        let index = joblets.index_of(joblet);
-
-        assert!(
-            !core::mem::replace(&mut is_removed[index as usize], true),
-            "joblet {index} came back twice"
-        );
-        indices.push(index);
-    }
-
-    assert_eq!(indices.len(), is_removed.len(), "removed joblets");
-
-    indices
-}
-
-/// Flushes the context and checks that the tree is empty and has all its entries back.
-fn assert_empty<const N: usize, S: TestSettings>(
-    tree: &Tree<N, S>,
-    context: &mut ThreadContext<'_, N, S>,
-) {
-    context.flush();
-    let stats = tree.stats();
-
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(
-        num_accounted_entries(&stats),
-        Tree::<N, S>::NUM_JOBLETS_PER_SUBTREE
-    );
-}
-
 fn removes_in_strict_priority_order<const N: usize, S: TestSettings>() {
     const NUM_JOBLETS_PER_PRIORITY: u32 = 100;
 
@@ -135,6 +97,8 @@ fn removes_in_strict_priority_order<const N: usize, S: TestSettings>() {
     let joblets = Joblets::new(num_joblets);
     let tree = Tree::<N, S>::new(1).unwrap();
     let mut context = ThreadContext::new(&tree);
+
+    assert_eq!(tree.capacity(), Tree::<N, S>::NUM_JOBLETS_PER_SUBTREE);
 
     // The least important block first, so that the order of the adds is not the expected one.
     for priority in (0..N as u32).rev() {
@@ -154,8 +118,9 @@ fn removes_in_strict_priority_order<const N: usize, S: TestSettings>() {
         indices.is_sorted_by_key(|index| index / NUM_JOBLETS_PER_PRIORITY),
         "a joblet came out after a less important one"
     );
+    assert_each_removed_once(indices, 0..joblets.len());
 
-    assert_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn returns_every_joblet_that_spilled<const N: usize, S: TestSettings>() {
@@ -190,9 +155,10 @@ fn returns_every_joblet_that_spilled<const N: usize, S: TestSettings>() {
     assert_eq!(stats.num_joblets, num_added);
 
     // Spill lists promise no order.
-    drain(&tree, &mut context, &joblets);
+    let indices = drain(&tree, &mut context, &joblets);
+    assert_each_removed_once(indices, 0..joblets.len());
 
-    assert_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }
 
 fn reports_what_it_contains_below_each_priority<const N: usize, S: TestSettings>() {
@@ -268,7 +234,7 @@ fn adds_a_batch_at_its_first_and_its_last_priority<const N: usize, S: TestSettin
     let tree = Tree::<N, S>::new(1).unwrap();
     let mut context = ThreadContext::new(&tree);
 
-    let batch: Vec<_> = (0..joblets.len()).map(|index| joblets.get(index)).collect();
+    let batch = joblets.pointers(0..joblets.len());
     let (first_batch, last_batch) = batch.split_at(NUM_JOBLETS_PER_BATCH as usize);
 
     // The least important batch first, so that the removals have to turn the order around.
@@ -290,6 +256,7 @@ fn adds_a_batch_at_its_first_and_its_last_priority<const N: usize, S: TestSettin
         N == 1 || indices.is_sorted_by_key(|index| index / NUM_JOBLETS_PER_BATCH),
         "the batches came out in the wrong order"
     );
+    assert_each_removed_once(indices, 0..joblets.len());
 
-    assert_empty(&tree, &mut context);
+    assert_empty(&tree, [&mut context]);
 }

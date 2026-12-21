@@ -15,16 +15,14 @@
 
 mod common;
 
-use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::time::Instant;
 
 use common::{
-    Joblets, NUM_PRIORITIES, NUM_TEST_JOBLETS, NUM_TEST_JOBLETS_PER_PRIORITY, TestContext,
-    TestSettings, TestTree, add, variant_tests,
+    Joblets, NUM_PRIORITIES, NUM_TEST_JOBLETS, NUM_TEST_JOBLETS_PER_PRIORITY, Tally, TestContext,
+    TestSettings, TestTree, add, add_range, num_cores, variant_tests,
 };
-use joblet::{Joblet, Priority};
+use joblet::Priority;
 
 variant_tests! {
     two_threads_add_then_one_removes,
@@ -41,60 +39,6 @@ const NUM_ITERATIONS: u32 = 100;
 /// A miss does not prove that the tree is empty while others work on it, so a worker only gives up after this many in
 /// a row. It does give up, so that a lost joblet fails the test instead of hanging it.
 const NUM_MISSES_BEFORE_GIVING_UP: u32 = 1024;
-
-/// Counts the removals of every joblet, from any thread.
-///
-/// Workers record what they see and the test checks it after they are done: a panic in one worker would leave the
-/// others waiting for its joblets forever.
-struct Tally<'joblets> {
-    joblets: &'joblets Joblets,
-    num_times_removed: Vec<AtomicU32>,
-    num_removed: AtomicU32,
-    num_unknown: AtomicU32,
-}
-
-impl<'joblets> Tally<'joblets> {
-    fn new(joblets: &'joblets Joblets) -> Self {
-        Self {
-            joblets,
-            num_times_removed: (0..joblets.len()).map(|_| AtomicU32::new(0)).collect(),
-            num_removed: AtomicU32::new(0),
-            num_unknown: AtomicU32::new(0),
-        }
-    }
-
-    fn record(&self, joblet: NonNull<Joblet>) {
-        let first = self.joblets.get(0).addr().get();
-        let index = joblet.addr().get().wrapping_sub(first) / size_of::<Joblet>();
-
-        self.num_times_removed
-            .get(index)
-            .unwrap_or(&self.num_unknown)
-            .fetch_add(1, Ordering::Relaxed);
-        self.num_removed.fetch_add(1, Ordering::Release);
-    }
-
-    fn num_removed(&self) -> u32 {
-        self.num_removed.load(Ordering::Acquire)
-    }
-
-    /// Checks that every joblet was removed once.
-    fn assert_complete(&self) {
-        let num_wrong = self
-            .num_times_removed
-            .iter()
-            .filter(|count| count.load(Ordering::Relaxed) != 1)
-            .count();
-
-        assert_eq!(
-            self.num_unknown.load(Ordering::Relaxed),
-            0,
-            "unknown joblets"
-        );
-        assert_eq!(num_wrong, 0, "joblets lost or removed twice");
-        assert_eq!(self.num_removed(), self.joblets.len(), "removed joblets");
-    }
-}
 
 fn assert_num_joblets_per_priority<S: TestSettings>(tree: &TestTree<S>, num_joblets: u32) {
     let stats = tree.stats();
@@ -235,10 +179,6 @@ fn one_thread_adds_while_another_removes<S: TestSettings>() {
     }
 }
 
-fn num_cores() -> u32 {
-    std::thread::available_parallelism().map_or(4, |num_cores| num_cores.get() as u32)
-}
-
 fn saturates_every_core<S: TestSettings>() {
     let num_threads = num_cores().min(TestTree::<S>::MAX_SUBTREES);
     let num_per_thread = TestTree::<S>::NUM_JOBLETS_PER_SUBTREE;
@@ -342,10 +282,9 @@ fn oversubscribes_every_core<S: TestSettings>() {
                 scope.spawn(move || {
                     let mut context = TestContext::new(tree);
 
-                    for index in 0..num_per_subtree {
-                        let joblet = refill.get(subtree_index * num_per_subtree + index);
-                        add(tree, &mut context, joblet, Priority::Normal.into());
-                    }
+                    let first_index = subtree_index * num_per_subtree;
+                    let indices = first_index..first_index + num_per_subtree;
+                    add_range(tree, &mut context, refill, indices, Priority::Normal);
                 });
             }
         });

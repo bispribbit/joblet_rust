@@ -22,7 +22,10 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 
-use common::{Joblets, TestContext, TestSettings, TestTree, add, variant_tests};
+use common::{
+    Joblets, TestContext, TestSettings, TestTree, add, add_range, assert_each_removed_once, drain,
+    variant_tests,
+};
 use joblet::Priority;
 
 variant_tests! {
@@ -33,27 +36,6 @@ variant_tests! {
     reaches_every_leaf_of_a_static_population_with_two_contexts,
 }
 
-fn add_all<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-) {
-    for index in 0..joblets.len() {
-        add(tree, context, joblets.get(index), Priority::Normal.into());
-    }
-}
-
-/// Removes joblets until the first miss and returns their indices, in the order of the removals.
-fn drain<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-) -> Vec<u32> {
-    core::iter::from_fn(|| tree.try_remove(context))
-        .map(|joblet| joblets.index_of(joblet))
-        .collect()
-}
-
 fn drains_in_one_pass<S: TestSettings>() {
     // Two full leaves: the scan has to cross from one to the other, and wrap to what it skipped.
     const NUM_JOBLETS: u32 = 128;
@@ -62,12 +44,15 @@ fn drains_in_one_pass<S: TestSettings>() {
     let tree = TestTree::<S>::new(1).unwrap();
     let mut context = TestContext::new(&tree);
 
-    add_all(&tree, &mut context, &joblets);
+    add_range(
+        &tree,
+        &mut context,
+        &joblets,
+        0..joblets.len(),
+        Priority::Normal,
+    );
 
-    let mut removed = drain(&tree, &mut context, &joblets);
-    removed.sort_unstable();
-
-    assert!(removed.into_iter().eq(0..NUM_JOBLETS));
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..NUM_JOBLETS);
     assert_eq!(tree.stats().num_total_joblets, 0);
 }
 
@@ -78,7 +63,13 @@ fn rotates_within_a_leaf<S: TestSettings>() {
     let tree = TestTree::<S>::new(1).unwrap();
     let mut context = TestContext::new(&tree);
 
-    add_all(&tree, &mut context, &joblets);
+    add_range(
+        &tree,
+        &mut context,
+        &joblets,
+        0..joblets.len(),
+        Priority::Normal,
+    );
 
     let removed = drain(&tree, &mut context, &joblets);
     assert_eq!(removed.len(), NUM_JOBLETS as usize);
@@ -101,7 +92,13 @@ fn does_not_starve_a_high_leaf<S: TestSettings>() {
     let tree = TestTree::<S>::new(1).unwrap();
     let mut context = TestContext::new(&tree);
 
-    add_all(&tree, &mut context, &joblets);
+    add_range(
+        &tree,
+        &mut context,
+        &joblets,
+        0..joblets.len(),
+        Priority::Normal,
+    );
 
     let mut num_times_removed = [0; NUM_JOBLETS as usize];
 
@@ -145,7 +142,13 @@ fn count_never_removed<S: TestSettings>(
         .collect();
     let mut thief = TestContext::with_subtree(&tree, 0);
 
-    add_all(&tree, &mut owners[0], &joblets);
+    add_range(
+        &tree,
+        &mut owners[0],
+        &joblets,
+        0..joblets.len(),
+        Priority::Normal,
+    );
 
     let captured: Vec<_> = (0..num_captured)
         .map(|_| tree.try_remove(&mut thief).unwrap())

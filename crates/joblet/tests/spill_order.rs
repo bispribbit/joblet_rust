@@ -16,8 +16,8 @@
 mod common;
 
 use common::{
-    Joblets, TestContext, TestSettings, TestTree, add, flushed_stats, num_accounted_entries,
-    variant_tests,
+    Joblets, TestContext, TestSettings, TestTree, add, add_range, assert_empty, assert_full, drain,
+    drain_and_count, num_accounted_entries, variant_tests,
 };
 use joblet::Priority;
 
@@ -34,15 +34,10 @@ fn overfill<S: TestSettings>(
     context: &mut TestContext<'_, S>,
     joblets: &Joblets,
 ) {
-    for index in 0..joblets.len() {
-        add(tree, context, joblets.get(index), Priority::Normal.into());
-    }
+    add_range(tree, context, joblets, 0..joblets.len(), Priority::Normal);
 
-    let stats = tree.stats();
-    assert_eq!(stats.num_total_joblets, joblets.len());
-    assert_eq!(stats.num_spilled_joblets, NUM_SPILLED);
-    assert_eq!(stats.num_free_entries, 0);
-    assert_eq!(num_accounted_entries(&stats), tree.capacity());
+    assert_eq!(joblets.len(), tree.capacity() + NUM_SPILLED);
+    assert_full(tree, NUM_SPILLED);
 }
 
 fn drains_a_spill_list_in_order_single_threaded<S: TestSettings>() {
@@ -57,9 +52,7 @@ fn drains_a_spill_list_in_order_single_threaded<S: TestSettings>() {
 
     // A removal moves its scan past the entry before a spilled joblet gets it. The first 512 removals so seat the
     // spilled joblets behind the scan, which reaches them after the last resident one, in the order of the list.
-    let removed: Vec<_> = core::iter::from_fn(|| tree.try_remove(&mut context))
-        .map(|joblet| joblets.index_of(joblet))
-        .collect();
+    let removed = drain(&tree, &mut context, &joblets);
     assert_eq!(removed.len(), joblets.len() as usize);
 
     let (residents, spilled) = removed.split_at(num_resident as usize);
@@ -72,10 +65,7 @@ fn drains_a_spill_list_in_order_single_threaded<S: TestSettings>() {
         "the spilled joblets come back oldest first"
     );
 
-    let stats = flushed_stats(&tree, &mut [&mut context]);
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, tree.capacity());
+    assert_empty(&tree, [&mut context]);
 }
 
 fn returns_every_spilled_joblet_under_a_steady_backlog<S: TestSettings>() {
@@ -107,6 +97,6 @@ fn returns_every_spilled_joblet_under_a_steady_backlog<S: TestSettings>() {
     assert_eq!(stats.num_spilled_joblets, NUM_SPILLED);
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
-    let num_removed = core::iter::from_fn(|| tree.try_remove(&mut context)).count();
-    assert_eq!(num_removed, joblets.len() as usize);
+    let num_removed = drain_and_count(&tree, &mut context);
+    assert_eq!(num_removed, joblets.len());
 }

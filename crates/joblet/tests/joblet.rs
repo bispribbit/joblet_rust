@@ -14,8 +14,8 @@
 mod common;
 
 use common::{
-    Joblets, TestContext, TestSettings, TestTree, add, flushed_stats, num_accounted_entries,
-    variant_tests,
+    Joblets, TestContext, TestSettings, TestTree, add, add_range, assert_empty,
+    num_accounted_entries, variant_tests,
 };
 use joblet::Priority;
 
@@ -31,14 +31,13 @@ fn spilled_joblet_comes_back_once_and_is_reusable<S: TestSettings>() {
     let mut context = TestContext::new(&tree);
 
     // One priority, so the joblet that finds the tree full cannot displace another one.
-    for index in 0..=num_resident {
-        add(
-            &tree,
-            &mut context,
-            joblets.get(index),
-            Priority::Normal.into(),
-        );
-    }
+    add_range(
+        &tree,
+        &mut context,
+        &joblets,
+        0..num_resident + 1,
+        Priority::Normal,
+    );
 
     let stats = tree.stats();
     assert_eq!(stats.num_total_joblets, num_resident + 1);
@@ -57,10 +56,7 @@ fn spilled_joblet_comes_back_once_and_is_reusable<S: TestSettings>() {
     assert_eq!(num_spilled_joblet_removed, 1);
     assert_eq!(num_removed, num_resident + 1);
 
-    let stats = flushed_stats(&tree, &mut [&mut context]);
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(num_accounted_entries(&stats), tree.capacity());
+    assert_empty(&tree, [&mut context]);
 
     // The state word held a link: the removal has to reset it, or a debug build rejects this add.
     add(&tree, &mut context, spilled_joblet, Priority::High.into());

@@ -18,11 +18,12 @@ mod common;
 
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::AtomicU32;
 
 use common::{
-    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, add_batch, flushed_stats,
-    num_accounted_entries,
+    Joblets, NUM_PRIORITIES, Tally, TestContext, TestSettings, TestTree, add, add_batch, add_range,
+    assert_each_removed_once, assert_empty, drain, flushed_stats, num_accounted_entries,
+    wait_for_all,
 };
 use joblet::{
     BoostContext, ContextValidation, DefaultSettings, Joblet, NoIdleWake, Priority, SingleDomain,
@@ -105,37 +106,6 @@ leaf_count_tests! {
 
 const NUM_SUBTREES: u32 = 2;
 
-/// Removes joblets until the first miss and returns their indices, in the order of the removals.
-fn drain<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-) -> Vec<u32> {
-    core::iter::from_fn(|| tree.try_remove(context))
-        .map(|joblet| joblets.index_of(joblet))
-        .collect()
-}
-
-fn assert_removed_once_each(mut removed: Vec<u32>, joblets: &Joblets) {
-    removed.sort_unstable();
-    assert!(
-        removed.iter().copied().eq(0..joblets.len()),
-        "a joblet was lost or removed twice"
-    );
-}
-
-/// Checks a tree whose contexts are flushed.
-fn assert_empty<S: TestSettings>(tree: &TestTree<S>) {
-    let stats = tree.stats();
-
-    assert_eq!(stats.num_total_joblets, 0);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(
-        stats.num_free_entries,
-        NUM_SUBTREES * TestTree::<S>::NUM_JOBLETS_PER_SUBTREE
-    );
-}
-
 fn reports_capacity_and_size<S: TestSettings>() {
     const {
         assert!(
@@ -158,7 +128,11 @@ fn reports_capacity_and_size<S: TestSettings>() {
     let tree = TestTree::<S>::new_in(&mut memory[offset..offset + size], NUM_SUBTREES).unwrap();
 
     assert_eq!(tree.stats().num_subtrees, NUM_SUBTREES);
-    assert_empty(&tree);
+    assert_eq!(
+        tree.capacity(),
+        NUM_SUBTREES * TestTree::<S>::NUM_JOBLETS_PER_SUBTREE
+    );
+    assert_empty(&tree, []);
 }
 
 fn removes_in_order_across_subtrees_and_aliases<S: TestSettings>() {
@@ -207,10 +181,10 @@ fn removes_in_order_across_subtrees_and_aliases<S: TestSettings>() {
     }
 
     assert!(removed.is_sorted_by_key(|index| index / NUM_PER_PRIORITY));
-    assert_removed_once_each(removed, &joblets);
+    assert_each_removed_once(removed, 0..joblets.len());
 
     drop(contexts);
-    assert_empty(&tree);
+    assert_empty(&tree, []);
 }
 
 fn borrows_evicts_and_spills<S: TestSettings>() {
@@ -225,14 +199,7 @@ fn borrows_evicts_and_spills<S: TestSettings>() {
     let other_context = TestContext::with_subtree(&tree, 1);
 
     // Fill subtree 0, and borrow every entry of subtree 1.
-    for index in 0..capacity {
-        add(
-            &tree,
-            &mut context,
-            joblets.get(index),
-            Priority::Low.into(),
-        );
-    }
+    add_range(&tree, &mut context, &joblets, 0..capacity, Priority::Low);
 
     let stats = flushed_stats(&tree, &mut [&mut context]);
     assert_eq!(stats.num_total_joblets, capacity);
@@ -242,23 +209,15 @@ fn borrows_evicts_and_spills<S: TestSettings>() {
     // The high joblets evict low ones. The low joblets after them have nothing to evict, and spill.
     let high = capacity..capacity + NUM_HIGH;
 
-    for index in high.clone() {
-        add(
-            &tree,
-            &mut context,
-            joblets.get(index),
-            Priority::High.into(),
-        );
-    }
+    add_range(&tree, &mut context, &joblets, high.clone(), Priority::High);
 
-    for index in high.end..joblets.len() {
-        add(
-            &tree,
-            &mut context,
-            joblets.get(index),
-            Priority::Low.into(),
-        );
-    }
+    add_range(
+        &tree,
+        &mut context,
+        &joblets,
+        high.end..joblets.len(),
+        Priority::Low,
+    );
 
     let stats = flushed_stats(&tree, &mut [&mut context]);
     assert_eq!(stats.num_total_joblets, joblets.len());
@@ -274,10 +233,10 @@ fn borrows_evicts_and_spills<S: TestSettings>() {
             .iter()
             .all(|index| high.contains(index))
     );
-    assert_removed_once_each(removed, &joblets);
+    assert_each_removed_once(removed, 0..joblets.len());
 
     drop((context, other_context));
-    assert_empty(&tree);
+    assert_empty(&tree, []);
 }
 
 fn batch_add_crosses_leaves_and_spills<S: TestSettings>() {
@@ -286,7 +245,7 @@ fn batch_add_crosses_leaves_and_spills<S: TestSettings>() {
     let capacity = NUM_SUBTREES * TestTree::<S>::NUM_JOBLETS_PER_SUBTREE;
 
     let joblets = Joblets::new(capacity + NUM_SPILLED);
-    let batch: Vec<_> = (0..joblets.len()).map(|index| joblets.get(index)).collect();
+    let batch = joblets.pointers(0..joblets.len());
     let tree = TestTree::<S>::new(NUM_SUBTREES).unwrap();
     let mut context = TestContext::with_subtree(&tree, 0);
 
@@ -297,10 +256,10 @@ fn batch_add_crosses_leaves_and_spills<S: TestSettings>() {
     assert_eq!(stats.num_spilled_joblets, NUM_SPILLED);
     assert_eq!(num_accounted_entries(&stats), capacity);
 
-    assert_removed_once_each(drain(&tree, &mut context, &joblets), &joblets);
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..joblets.len());
 
     drop(context);
-    assert_empty(&tree);
+    assert_empty(&tree, []);
 }
 
 fn boosts_resident_and_spilled_joblets<S: TestSettings>() {
@@ -313,14 +272,7 @@ fn boosts_resident_and_spilled_joblets<S: TestSettings>() {
     let mut context = TestContext::with_subtree(&tree, 0);
     let mut boost_context = BoostContext::new(&tree);
 
-    for index in 0..num_low {
-        add(
-            &tree,
-            &mut context,
-            joblets.get(index),
-            Priority::Low.into(),
-        );
-    }
+    add_range(&tree, &mut context, &joblets, 0..num_low, Priority::Low);
 
     add(
         &tree,
@@ -343,10 +295,10 @@ fn boosts_resident_and_spilled_joblets<S: TestSettings>() {
     assert_ne!(num_boosted, 0);
     assert_ne!(tree.stats().num_joblets[Priority::High as usize], 0);
 
-    assert_removed_once_each(drain(&tree, &mut context, &joblets), &joblets);
+    assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..joblets.len());
 
     drop(context);
-    assert_empty(&tree);
+    assert_empty(&tree, []);
 }
 
 fn masked_and_starved_removals<S: TestSettings>() {
@@ -390,64 +342,10 @@ fn masked_and_starved_removals<S: TestSettings>() {
     assert!(first_low < last_high);
 
     removed.push(masked);
-    assert_removed_once_each(removed, &joblets);
+    assert_each_removed_once(removed, 0..joblets.len());
 
     drop(contexts);
-    assert_empty(&tree);
-}
-
-/// Counts the removals of every joblet, from any thread.
-///
-/// Workers record what they see and the test checks it after they are done: a panic in one worker would leave the
-/// others waiting for its joblets forever.
-struct Tally<'joblets> {
-    joblets: &'joblets Joblets,
-    num_times_removed: Vec<AtomicU32>,
-    num_removed: AtomicU32,
-    num_unknown: AtomicU32,
-}
-
-impl<'joblets> Tally<'joblets> {
-    fn new(joblets: &'joblets Joblets) -> Self {
-        Self {
-            joblets,
-            num_times_removed: (0..joblets.len()).map(|_| AtomicU32::new(0)).collect(),
-            num_removed: AtomicU32::new(0),
-            num_unknown: AtomicU32::new(0),
-        }
-    }
-
-    fn record(&self, joblet: NonNull<Joblet>) {
-        let first = self.joblets.get(0).addr().get();
-        let index = joblet.addr().get().wrapping_sub(first) / size_of::<Joblet>();
-
-        self.num_times_removed
-            .get(index)
-            .unwrap_or(&self.num_unknown)
-            .fetch_add(1, Ordering::Relaxed);
-        self.num_removed.fetch_add(1, Ordering::Release);
-    }
-
-    fn num_removed(&self) -> u32 {
-        self.num_removed.load(Ordering::Acquire)
-    }
-
-    /// Checks that every joblet was removed once.
-    fn assert_complete(&self) {
-        let num_wrong = self
-            .num_times_removed
-            .iter()
-            .filter(|count| count.load(Ordering::Relaxed) != 1)
-            .count();
-
-        assert_eq!(
-            self.num_unknown.load(Ordering::Relaxed),
-            0,
-            "unknown joblets"
-        );
-        assert_eq!(num_wrong, 0, "joblets lost or removed twice");
-        assert_eq!(self.num_removed(), self.joblets.len(), "removed joblets");
-    }
+    assert_empty(&tree, []);
 }
 
 fn tiny_tree_survives_concurrent_overflow_and_steals<S: TestSettings>() {
@@ -467,11 +365,7 @@ fn tiny_tree_survives_concurrent_overflow_and_steals<S: TestSettings>() {
         let mut context = TestContext::new(&tree);
 
         // They start together, to get in each other's way.
-        num_ready.fetch_add(1, Ordering::Release);
-
-        while num_ready.load(Ordering::Acquire) != NUM_THREADS {
-            std::thread::yield_now();
-        }
+        wait_for_all(&num_ready, NUM_THREADS);
 
         for index in 0..num_per_thread {
             let joblet = joblets.get(thread_index * num_per_thread + index);
@@ -493,5 +387,5 @@ fn tiny_tree_survives_concurrent_overflow_and_steals<S: TestSettings>() {
     });
 
     tally.assert_complete();
-    assert_empty(&tree);
+    assert_empty(&tree, []);
 }

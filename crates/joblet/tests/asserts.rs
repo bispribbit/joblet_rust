@@ -20,14 +20,13 @@
 
 mod common;
 
-use core::any::TypeId;
 use core::panic::AssertUnwindSafe;
 use core::ptr::NonNull;
 use std::panic::catch_unwind;
 
 use common::{
-    Joblets, NUM_PRIORITIES, NoValidateContext, TestContext, TestSettings, TestTree, add,
-    add_batch, variant_tests,
+    Joblets, NUM_PRIORITIES, TestContext, TestSettings, TestTree, add, add_batch, add_range,
+    catches_foreign_contexts, variant_tests,
 };
 use joblet::{HAS_ASSERT_CHECKS, Joblet, JobletPtr, MAX_TAG, Priority, ThreadContext};
 
@@ -119,8 +118,7 @@ fn correct_use_does_not_panic<S: TestSettings>() {
 }
 
 fn foreign_context_is_caught<S: TestSettings>() {
-    // Without the validation, only the assert checks catch this: in a release build it is undefined behavior.
-    if !HAS_ASSERT_CHECKS && TypeId::of::<S>() == TypeId::of::<NoValidateContext>() {
+    if !catches_foreign_contexts::<S>() {
         return;
     }
 
@@ -217,10 +215,13 @@ fn drop_of_a_tree_with_joblets_is_caught<S: TestSettings>() {
             let tree = TestTree::<S>::new(1).unwrap();
             let mut context = TestContext::new(&tree);
 
-            for index in 0..num_joblets {
-                let joblet = joblets.get(index);
-                add(&tree, &mut context, joblet, Priority::Normal.into());
-            }
+            add_range(
+                &tree,
+                &mut context,
+                &joblets,
+                0..num_joblets,
+                Priority::Normal,
+            );
         });
 
         assert_eq!(message.as_deref(), HAS_ASSERT_CHECKS.then_some(NOT_EMPTY));

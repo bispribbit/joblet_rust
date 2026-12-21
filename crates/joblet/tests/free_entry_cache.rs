@@ -18,8 +18,8 @@
 mod common;
 
 use common::{
-    Joblets, TestContext, TestSettings, TestTree, add, add_batch, flushed_stats,
-    num_accounted_entries, variant_tests,
+    Joblets, TestContext, TestSettings, TestTree, add, add_batch, add_range, assert_full,
+    drain_and_count, flushed_stats, num_accounted_entries, variant_tests,
 };
 use joblet::Priority;
 
@@ -32,22 +32,6 @@ variant_tests! {
     does_not_spill_while_the_context_holds_entries,
 }
 
-fn add_range<S: TestSettings>(
-    tree: &TestTree<S>,
-    context: &mut TestContext<'_, S>,
-    joblets: &Joblets,
-    indices: core::ops::Range<u32>,
-) {
-    for index in indices {
-        add(tree, context, joblets.get(index), Priority::Normal.into());
-    }
-}
-
-/// Removes joblets until the first miss and returns how many there were.
-fn drain<S: TestSettings>(tree: &TestTree<S>, context: &mut TestContext<'_, S>) -> u32 {
-    core::iter::from_fn(|| tree.try_remove(context)).count() as u32
-}
-
 fn add_spends_its_cached_entries_first<S: TestSettings>() {
     let joblets = Joblets::new(2);
     let tree = TestTree::<S>::new(1).unwrap();
@@ -55,7 +39,13 @@ fn add_spends_its_cached_entries_first<S: TestSettings>() {
 
     // The first add takes a batch of entries, and the second one uses the next of them.
     for index in 0..2 {
-        add_range(&tree, &mut context, &joblets, index..index + 1);
+        add_range(
+            &tree,
+            &mut context,
+            &joblets,
+            index..index + 1,
+            Priority::Normal,
+        );
 
         let stats = tree.stats();
         assert_eq!(stats.num_total_joblets, index + 1);
@@ -69,7 +59,7 @@ fn add_spends_its_cached_entries_first<S: TestSettings>() {
     assert_eq!(stats.num_free_entries, tree.capacity() - 2);
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
-    assert_eq!(drain(&tree, &mut context), 2);
+    assert_eq!(drain_and_count(&tree, &mut context), 2);
 }
 
 /// An add with an entry of another subtree would publish work there, so stolen entries stay out of the add cache.
@@ -81,11 +71,11 @@ fn stolen_entries_are_not_spent_on_an_add<S: TestSettings>() {
     let mut thief = TestContext::with_subtree(&tree, 0);
     let mut owner = TestContext::with_subtree(&tree, 1);
 
-    add_range(&tree, &mut owner, &joblets, 0..num_stolen);
+    add_range(&tree, &mut owner, &joblets, 0..num_stolen, Priority::Normal);
 
     // From here on, only the thief can hold an entry.
     owner.flush();
-    assert_eq!(drain(&tree, &mut thief), num_stolen);
+    assert_eq!(drain_and_count(&tree, &mut thief), num_stolen);
 
     let stats = tree.stats();
     assert_eq!(stats.num_total_joblets, 0);
@@ -123,7 +113,13 @@ fn spilled_work_goes_before_the_cache<S: TestSettings>() {
     let mut context = TestContext::new(&tree);
 
     // One subtree and one priority: there is nothing to borrow and nothing to evict.
-    add_range(&tree, &mut context, &joblets, 0..num_resident + 1);
+    add_range(
+        &tree,
+        &mut context,
+        &joblets,
+        0..num_resident + 1,
+        Priority::Normal,
+    );
 
     let stats = tree.stats();
     assert_eq!(stats.num_spilled_joblets, 1);
@@ -138,7 +134,7 @@ fn spilled_work_goes_before_the_cache<S: TestSettings>() {
     assert_eq!(stats.num_free_entries, 0);
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
-    assert_eq!(drain(&tree, &mut context), num_resident);
+    assert_eq!(drain_and_count(&tree, &mut context), num_resident);
 }
 
 fn batch_add_spends_its_cached_entries_first<S: TestSettings>() {
@@ -165,9 +161,7 @@ fn batch_add_spends_its_cached_entries_first<S: TestSettings>() {
     );
     assert_eq!(tree.stats().num_free_entries, num_free_after_refill);
 
-    let batch: Vec<_> = (0..NUM_BATCH_JOBLETS)
-        .map(|index| joblets.get(index))
-        .collect();
+    let batch = joblets.pointers(0..NUM_BATCH_JOBLETS);
     add_batch(&tree, &mut context, &batch, Priority::Normal.into());
 
     let stats = tree.stats();
@@ -181,7 +175,7 @@ fn batch_add_spends_its_cached_entries_first<S: TestSettings>() {
     );
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
-    assert_eq!(drain(&tree, &mut context), NUM_BATCH_JOBLETS + 1);
+    assert_eq!(drain_and_count(&tree, &mut context), NUM_BATCH_JOBLETS + 1);
 }
 
 /// A refill must not take entries that the adds cannot use.
@@ -192,16 +186,18 @@ fn fills_a_subtree_exactly<S: TestSettings>() {
     let tree = TestTree::<S>::new(1).unwrap();
     let mut context = TestContext::new(&tree);
 
-    add_range(&tree, &mut context, &joblets, 0..num_joblets);
+    add_range(
+        &tree,
+        &mut context,
+        &joblets,
+        0..num_joblets,
+        Priority::Normal,
+    );
 
     // Without a flush: nothing is left in the cache.
-    let stats = tree.stats();
-    assert_eq!(stats.num_total_joblets, num_joblets);
-    assert_eq!(stats.num_spilled_joblets, 0);
-    assert_eq!(stats.num_free_entries, 0);
-    assert_eq!(num_accounted_entries(&stats), tree.capacity());
+    assert_full(&tree, 0);
 
-    assert_eq!(drain(&tree, &mut context), num_joblets);
+    assert_eq!(drain_and_count(&tree, &mut context), num_joblets);
 }
 
 /// The entries that a removal released are good for an add in the same subtree, even when the rest of the tree is full.
@@ -222,13 +218,25 @@ fn does_not_spill_while_the_context_holds_entries<S: TestSettings>() {
     let mut filler = TestContext::with_subtree(&tree, 0);
     let mut drainer = TestContext::with_subtree(&tree, 0);
 
-    add_range(&tree, &mut filler, &joblets, 0..NUM_WARM_UP_JOBLETS);
+    add_range(
+        &tree,
+        &mut filler,
+        &joblets,
+        0..NUM_WARM_UP_JOBLETS,
+        Priority::Normal,
+    );
     filler.flush();
 
-    assert_eq!(drain(&tree, &mut drainer), NUM_WARM_UP_JOBLETS);
+    assert_eq!(drain_and_count(&tree, &mut drainer), NUM_WARM_UP_JOBLETS);
     assert_ne!(tree.stats().num_free_entries, tree.capacity());
 
-    add_range(&tree, &mut filler, &joblets, 0..num_fill_joblets);
+    add_range(
+        &tree,
+        &mut filler,
+        &joblets,
+        0..num_fill_joblets,
+        Priority::Normal,
+    );
 
     let num_spilled = tree.stats().num_spilled_joblets;
     assert_ne!(num_spilled, 0);
@@ -238,9 +246,10 @@ fn does_not_spill_while_the_context_holds_entries<S: TestSettings>() {
         &mut drainer,
         &joblets,
         num_fill_joblets..num_fill_joblets + 1,
+        Priority::Normal,
     );
     assert_eq!(tree.stats().num_spilled_joblets, num_spilled);
 
-    drain(&tree, &mut drainer);
-    drain(&tree, &mut filler);
+    drain_and_count(&tree, &mut drainer);
+    drain_and_count(&tree, &mut filler);
 }
