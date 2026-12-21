@@ -84,8 +84,15 @@ fn keep(value: bool) {
     core::hint::black_box(value);
 }
 
+/// The number of processors of the machine.
+///
+/// It is read once, before the first thread is pinned: on Linux the count is that of the processors that the calling
+/// thread may use, and a thread starts with the affinity of the one that spawned it.
 fn num_processors() -> u32 {
-    thread::available_parallelism().map_or(1, |count| count.get() as u32)
+    static NUM_PROCESSORS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+    *NUM_PROCESSORS
+        .get_or_init(|| thread::available_parallelism().map_or(1, |count| count.get() as u32))
 }
 
 /// One thread per physical core first, then their SMT siblings, for processors that number siblings in pairs.
