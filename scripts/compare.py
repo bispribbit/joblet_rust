@@ -68,7 +68,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=0.03)
     parser.add_argument("--max-load", type=float, help="measure a row only while the machine is less busy than this, "
                         "from 0 to 1, right before and right after (Windows and Linux)")
-    parser.add_argument("--json", help="also write all the values to this file")
+    parser.add_argument("--json", help="also write all the values to this file, after every round")
     arguments = parser.parse_args()
 
     builds = [build.split("=", 1) for build in arguments.builds]
@@ -90,9 +90,9 @@ def main():
             for build, value in times:
                 values[row][build].append(value)
 
-    if arguments.json:
-        with open(arguments.json, "w", encoding="utf-8") as file:
-            json.dump(values, file, indent=1)
+        if arguments.json:
+            with open(arguments.json, "w", encoding="utf-8") as file:
+                json.dump(values, file, indent=1)
 
     judged = builds[-1][0]
     others = [build for build, _ in builds[:-1]]
