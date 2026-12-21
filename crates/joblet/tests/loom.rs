@@ -29,6 +29,7 @@
 )]
 #![expect(
     clippy::indexing_slicing,
+    clippy::missing_assert_message,
     clippy::unwrap_used,
     reason = "generic test bodies, like the #[test] functions that these lints leave alone: a panic fails the test"
 )]

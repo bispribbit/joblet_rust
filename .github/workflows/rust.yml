@@ -1,0 +1,193 @@
+name: Rust
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  push:
+    # ci/* branches run CI before a change lands on main
+    branches: [ "main", "ci/**" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    # The same version as rust-toolchain.toml
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+        components: rustfmt, clippy
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+
+    - name: Cargo Fmt
+      run: cargo fmt --all -- --check
+
+    - name: Cargo Clippy
+      run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+    # The baseline of the architecture, without the flags of .cargo/config.toml
+    - name: Cargo Clippy (x86-64)
+      env:
+        RUSTFLAGS: -C target-cpu=x86-64
+      run: cargo clippy --workspace --all-targets -- -D warnings
+
+    # The tree is `no_std`: it needs `alloc` only for the constructors that allocate
+    - name: Cargo Clippy (no_std, without alloc)
+      run: cargo clippy -p joblet --lib --no-default-features -- -D warnings
+
+    - name: Cargo Clippy (loom)
+      env:
+        RUSTFLAGS: --cfg loom
+      run: cargo clippy -p joblet --lib --test loom -- -D warnings
+
+    - name: Cargo Doc
+      env:
+        RUSTDOCFLAGS: -D warnings
+      run: cargo doc --workspace --no-deps
+
+  # The platforms of the C++ CI that GitHub runs: Linux and Windows on x86-64, Linux on ARM64, and macOS
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+          - name: linux-x64-baseline
+            os: ubuntu-latest
+            rustflags: -C target-cpu=x86-64
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+          - name: linux-arm64-lse-rcpc
+            os: ubuntu-24.04-arm
+            rustflags: -C target-feature=+lse,+rcpc
+          - name: windows-x64
+            os: windows-latest
+          - name: windows-arm64
+            os: windows-11-arm
+          - name: macos-arm64
+            os: macos-latest
+        profile: [debug, release]
+    name: test (${{ matrix.name }}, ${{ matrix.profile }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ matrix.name }}-${{ matrix.profile }}
+    # An empty RUSTFLAGS would still hide the flags of .cargo/config.toml
+    - name: Set RUSTFLAGS
+      if: matrix.rustflags
+      shell: bash
+      run: echo "RUSTFLAGS=${{ matrix.rustflags }}" >> "$GITHUB_ENV"
+    # Debug with every feature, release as a program has it: without the checks and the counters
+    - name: Cargo Test
+      run: cargo test --workspace ${{ matrix.profile == 'release' && '--release' || '--all-features' }}
+    - name: Run the examples
+      shell: bash
+      run: |
+        for example in crates/joblet/examples/*.rs; do
+          name=$(basename "$example" .rs)
+          echo "::group::$name"
+          cargo run --quiet -p joblet ${{ matrix.profile == 'release' && '--release' || '' }} --example "$name"
+          echo "::endgroup::"
+        done
+        cargo run --quiet -p joblet_dispatch ${{ matrix.profile == 'release' && '--release' || '' }} --example tree_dispatch
+
+  # The libraries on targets that GitHub has no runner for. The tree needs 64-bit atomics.
+  cross-targets:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+          - target: x86_64-linux-android
+          - target: aarch64-apple-ios
+          - target: x86_64-apple-darwin
+          - target: i686-unknown-linux-gnu
+          - target: armv7-unknown-linux-gnueabihf
+          # Bare metal, without `std` (as on a console)
+          - target: aarch64-unknown-none
+            no_std: true
+          - target: x86_64-unknown-none
+            no_std: true
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+        components: clippy
+        targets: ${{ matrix.target }}
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ matrix.target }}
+    - name: Cargo Clippy (no_std)
+      run: |
+        cargo clippy -p joblet --lib --target ${{ matrix.target }} -- -D warnings
+        cargo clippy -p joblet --lib --no-default-features --target ${{ matrix.target }} -- -D warnings
+    - name: Cargo Clippy (joblet_dispatch)
+      if: ${{ !matrix.no_std }}
+      run: cargo clippy -p joblet_dispatch --lib --target ${{ matrix.target }} -- -D warnings
+
+  # Explores the interleavings of the lock-free protocols, see crates/joblet/tests/loom.rs
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: --cfg loom
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+    - uses: Swatinem/rust-cache@v2
+    - run: cargo test -p joblet --release --test loom --config 'profile.release.lto="off"'
+
+  # Runs the same operations through C++ joblet and through Rust, and requires the same results after every one: what
+  # was removed, the statistics and the internal counters. Both compilers, on both architectures.
+  cpp-parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        cxx: [clang++, g++]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+    - uses: Swatinem/rust-cache@v2
+    - name: Get C++ joblet v1.0.0
+      run: |
+        git clone https://github.com/nfrechette/joblet.git "$RUNNER_TEMP/joblet"
+        git -C "$RUNNER_TEMP/joblet" checkout 6c8ee33ae0a0b4941da4db39301c1a30f1908852
+    - name: Build both
+      run: |
+        CXX=${{ matrix.cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/reference" -DJOBLET_DIR="$RUNNER_TEMP/joblet"
+        cmake --build "$RUNNER_TEMP/reference" -j "$(nproc)"
+        cargo build --release -p joblet_bench
+    - name: Compare the traces
+      run: |
+        "$RUNNER_TEMP/reference/joblet_cpp_trace" > cpp.txt
+        target/release/joblet_bench trace > rust.txt
+        wc -l cpp.txt rust.txt
+        test -s cpp.txt
+        cmp cpp.txt rust.txt
+    # Only that the two programs run: the runners are too noisy to compare them
+    - name: Run the benchmarks
+      run: |
+        "$RUNNER_TEMP/reference/joblet_cpp_bench" bm_add 0.05
+        target/release/joblet_bench bench bm_add 0.05

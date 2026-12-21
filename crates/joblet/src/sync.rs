@@ -3,7 +3,7 @@
 #[cfg(not(loom))]
 pub use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, fence};
 #[cfg(loom)]
-pub(crate) use loom::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, fence};
+pub use loom::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, fence};
 
 pub use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 
@@ -81,6 +81,14 @@ pub fn full_barrier_after_rmw() {
 /// `lfence` drains dispatch on x86-64 (`pause` does not and recovers almost none of the gain), and `isb` flushes the
 /// pipeline on `AArch64`. This is an optimization only: other targets do nothing.
 #[inline(always)]
+#[cfg_attr(
+    any(
+        loom,
+        miri,
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ),
+    expect(clippy::missing_const_for_fn, reason = "empty on this target only")
+)]
 pub fn root_clear_pause() {
     #[cfg(all(target_arch = "x86_64", not(any(loom, miri))))]
     // SAFETY: SSE2 is part of x86-64.
