@@ -7,6 +7,11 @@ on:
     # ci/* branches run CI before a change lands on main
     branches: [ "main", "ci/**" ]
 
+# A new push replaces the run of the one before
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -57,26 +62,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux-x64
-            os: ubuntu-latest
-          - name: linux-x64-baseline
-            os: ubuntu-latest
-            rustflags: -C target-cpu=x86-64
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
-          - name: linux-arm64-lse-rcpc
-            os: ubuntu-24.04-arm
-            rustflags: -C target-feature=+lse,+rcpc
-          - name: windows-x64
-            os: windows-latest
-          - name: windows-arm64
-            os: windows-11-arm
-          - name: macos-arm64
-            os: macos-latest
+        platform:
+          - { name: linux-x64, os: ubuntu-latest }
+          - { name: linux-x64-baseline, os: ubuntu-latest, rustflags: -C target-cpu=x86-64 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: linux-arm64-lse-rcpc, os: ubuntu-24.04-arm, rustflags: "-C target-feature=+lse,+rcpc" }
+          - { name: windows-x64, os: windows-latest }
+          - { name: windows-arm64, os: windows-11-arm }
+          - { name: macos-arm64, os: macos-latest }
         profile: [debug, release]
-    name: test (${{ matrix.name }}, ${{ matrix.profile }})
-    runs-on: ${{ matrix.os }}
+    name: test (${{ matrix.platform.name }}, ${{ matrix.profile }})
+    runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
@@ -85,12 +81,12 @@ jobs:
         toolchain: 1.100.1
     - uses: Swatinem/rust-cache@v2
       with:
-        key: ${{ matrix.name }}-${{ matrix.profile }}
+        key: ${{ matrix.platform.name }}-${{ matrix.profile }}
     # An empty RUSTFLAGS would still hide the flags of .cargo/config.toml
     - name: Set RUSTFLAGS
-      if: matrix.rustflags
+      if: matrix.platform.rustflags
       shell: bash
-      run: echo "RUSTFLAGS=${{ matrix.rustflags }}" >> "$GITHUB_ENV"
+      run: echo "RUSTFLAGS=${{ matrix.platform.rustflags }}" >> "$GITHUB_ENV"
     # Debug with every feature, release as a program has it: without the checks and the counters
     - name: Cargo Test
       run: cargo test --workspace ${{ matrix.profile == 'release' && '--release' || '--all-features' }}
@@ -183,6 +179,7 @@ jobs:
       # The sanitizers do not see through link-time optimization of the standard library
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_PANIC: unwind
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@nightly
