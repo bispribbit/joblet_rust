@@ -82,11 +82,7 @@ pub fn full_barrier_after_rmw() {
 /// pipeline on `AArch64`. This is an optimization only: other targets do nothing.
 #[inline(always)]
 #[cfg_attr(
-    any(
-        loom,
-        miri,
-        not(any(target_arch = "x86_64", target_arch = "aarch64"))
-    ),
+    any(loom, miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))),
     expect(clippy::missing_const_for_fn, reason = "empty on this target only")
 )]
 pub fn root_clear_pause() {
