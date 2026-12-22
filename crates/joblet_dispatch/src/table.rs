@@ -18,32 +18,50 @@ pub type Erased = NonNull<()>;
 
 type Handle = NonNull<Joblet>;
 
-/// The functions of one kind of tree.
+/// The functions of one kind of tree: one build with one topology.
 ///
 /// # Safety
 /// Every pointer that goes to a function must come from the `new_*` function of the same table, with nothing else that
 /// uses a context at the same time, and a context only goes along with the tree that it was made for. The processor has
 /// the features of the build of the table.
 pub struct Table {
+    /// Creates a tree. Returns `None` for a layout of the other topology too.
     pub new_tree: unsafe fn(Layout<'_>) -> Option<Erased>,
+    /// Destroys a tree of `new_tree`.
     pub drop_tree: unsafe fn(Erased),
+    /// Returns true if the tree has work at a priority of the mask.
     pub contains: unsafe fn(Erased, u32) -> bool,
+    /// Returns true if the tree has no work.
     pub is_empty: unsafe fn(Erased) -> bool,
+    /// Returns true if the tree has more important work than the priority.
     pub contains_below: unsafe fn(Erased, u32) -> bool,
+    /// Counts the joblets and the free entries of a tree.
     pub stats: unsafe fn(Erased) -> TreeStats,
 
+    /// Binds a thread context to a subtree of the tree, the next one round robin for `None`.
     pub new_thread_context: unsafe fn(Erased, Option<u32>) -> Erased,
+    /// Destroys a context of `new_thread_context`, which flushes it.
     pub drop_thread_context: unsafe fn(Erased),
+    /// Returns the home subtree of a thread context.
     pub subtree_index: unsafe fn(Erased) -> u32,
+    /// Returns the free entries that a thread context holds to its tree.
     pub flush: unsafe fn(Erased),
+    /// Binds a boost context to the tree.
     pub new_boost_context: unsafe fn(Erased) -> Erased,
+    /// Destroys a context of `new_boost_context`.
     pub drop_boost_context: unsafe fn(Erased),
 
+    /// Adds a joblet at a priority. This and the functions below take the tree and then the context.
     pub add: unsafe fn(Erased, Erased, Handle, u32),
+    /// Adds a run of joblets at one priority.
     pub add_batch: unsafe fn(Erased, Erased, &[Handle], u32),
+    /// Removes one of the most important joblets.
     pub try_remove: unsafe fn(Erased, Erased) -> Option<Handle>,
+    /// Removes a joblet that matches a priority mask and a steal mask.
     pub try_remove_masked: unsafe fn(Erased, Erased, u32, u64) -> Option<Handle>,
+    /// The last masked removal of a worker before it parks.
     pub try_remove_final: unsafe fn(Erased, Erased, u32, u64) -> Option<Handle>,
+    /// Raises joblets by one priority, up to this many per priority. Takes a boost context.
     pub boost_n: unsafe fn(Erased, Erased, u32) -> u32,
 }
 

@@ -116,6 +116,7 @@ fn returns_each_joblet_with_its_tag<S: TaggedSettings>() {
     let tree = TaggedTree::<S>::new(1).unwrap();
     let mut context = ThreadContext::new(&tree);
 
+    // At every priority, so that the removals go through each level of the priority walk.
     for index in 0..NUM_TEST_JOBLETS {
         let priority = index % NUM_PRIORITIES as u32;
         add(&tree, &mut context, tagged(&joblets, index), priority);
@@ -180,8 +181,8 @@ fn keeps_the_tags_of_spilled_and_evicted_joblets<S: TaggedSettings>() {
     let tree = TaggedTree::<S>::new(1).unwrap();
     let mut context = ThreadContext::new(&tree);
 
-    // The last low joblets spill, and every normal one evicts a low one: their tags move into the state words of the
-    // joblets, and back into entries during the drain.
+    // The first low joblets fill the subtree and the last ones spill. Then every normal one evicts a low one to the
+    // spill list: the tags of these move into the state words of the joblets, and back into entries during the drain.
     for index in 0..joblets.len() {
         let priority = if index < num_low_joblets {
             Priority::Low
@@ -208,6 +209,7 @@ fn keeps_the_tags_of_spilled_and_evicted_joblets<S: TaggedSettings>() {
     assert_empty(&tree, [&mut context]);
 }
 
+/// A boost links spilled joblets into another list, and has to keep the tag in the word that holds the link.
 fn keeps_the_tags_of_spilled_joblets_that_a_boost_moves<S: TaggedSettings>() {
     const NUM_SPILLED_LOW_JOBLETS: u32 = 200;
 
@@ -224,7 +226,7 @@ fn keeps_the_tags_of_spilled_joblets_that_a_boost_moves<S: TaggedSettings>() {
         add(&tree, &mut context, joblet, Priority::Low.into());
     }
 
-    // A boost only raises work that waits behind more important work.
+    // A boost only raises work that waits behind more important work, which this one is.
     let urgent = tagged(&joblets, num_low_joblets);
     add(&tree, &mut context, urgent, Priority::Realtime.into());
 
@@ -234,6 +236,7 @@ fn keeps_the_tags_of_spilled_joblets_that_a_boost_moves<S: TaggedSettings>() {
     drain_with_tags(&tree, &mut context, &joblets);
 }
 
+/// A bulk steal copies the words of the entries, with their tags, into the subtree of the thief.
 fn keeps_the_tags_of_joblets_that_a_bulk_steal_moves<S: TaggedSettings>() {
     // A lost reservation arms a bulk steal, so it takes several thieves that start together.
     const NUM_THIEVES: u32 = 3;

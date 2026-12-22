@@ -136,6 +136,7 @@ impl WorkerPool<'_> {
         let mut last_work_generation = 0;
 
         loop {
+            // Drain the tree. A miss does not mean that it is empty, so only several in a row count.
             let mut num_misses = 0;
 
             while num_misses < NUM_MISSES_BEFORE_SLEEP {
@@ -199,7 +200,8 @@ fn main() {
         .collect();
     let frame_joblets: Vec<_> = frame_jobs.iter().map(Job::joblet).collect();
 
-    // One subtree per thread. Each gets its own by index, whatever the order in which the threads start.
+    // One subtree per thread, so that each works on memory of its own and does not get in the way of the others. Each
+    // gets its own by index, whatever the order in which the threads start.
     let num_threads = num_threads();
     let num_workers = num_threads - 1;
     let tree = WorkTree::new(num_threads).expect("no memory for the tree");
@@ -230,17 +232,21 @@ fn main() {
             pool.num_outstanding
                 .store(NUM_FRAME_JOBS, Ordering::Relaxed);
 
-            // A batch takes a run of entries at once, with far fewer atomic operations than one add per job.
+            // A batch takes a run of entries at once, with far fewer atomic operations than one add per job. The jobs
+            // of one priority come back in no particular order.
             //
             // SAFETY: the jobs outlive the tree and stay where they are. The last frame is done, so its jobs are out of
             // the tree. The priority is below 4.
             unsafe { tree.add_batch(&mut render_context, &frame_joblets, Priority::High.into()) };
 
+            // One at a time, at a lower priority.
             for job in background_jobs {
                 // SAFETY: as above, and every background job is added once.
                 unsafe { tree.add(&mut render_context, job.joblet(), Priority::Low.into()) };
             }
 
+            // After all the adds of the frame: a worker that is about to sleep sees the new generation, and looks
+            // again.
             pool.wake_all(|state| state.work_generation += 1);
 
             // Help out rather than wait. Acquire pairs with the release of the last job.
@@ -249,6 +255,7 @@ fn main() {
             }
         }
 
+        // The scope waits for the workers to end. The background jobs that they leave run below.
         pool.wake_all(|state| state.is_running = false);
     });
 
@@ -258,6 +265,7 @@ fn main() {
     // The workers are gone and may have left background jobs. Without other threads, a miss means that nothing is left.
     while pool.run_one(&mut render_context) {}
 
+    // The workers flushed their contexts when they ended. With this one, every free entry is back for the statistics.
     render_context.flush();
 
     let num_frame_jobs_run = pool.num_frame_jobs_run.load(Ordering::Relaxed);

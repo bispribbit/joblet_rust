@@ -36,7 +36,8 @@ const NUM_FRAMES: u32 = 60;
 const NUM_FRAME_JOBS: u32 = 64;
 const NUM_BACKGROUND_JOBS_PER_FRAME: u32 = 4;
 
-/// The misses in a row before a worker gets ready to sleep. A wake costs far more than a few more tries.
+/// The misses in a row before a worker gets ready to sleep. A wake costs far more than a few more tries, which often
+/// bridge the gap between two adds.
 const NUM_MISSES_BEFORE_SLEEP: u32 = 32;
 
 enum JobKind<'jobs> {
@@ -49,7 +50,8 @@ enum JobKind<'jobs> {
     Background,
 }
 
-/// A unit of work, with its joblet first so that a pointer to one is a pointer to the other.
+/// A unit of work, with its joblet first so that a pointer to one is a pointer to the other. The alignment keeps two
+/// jobs off the same cache line, because different threads write to them.
 ///
 /// Threads share jobs by reference, so what changes is atomic. Relaxed is enough for that: the add and the removal
 /// of a job already order everything before the one ahead of everything after the other.
@@ -102,7 +104,7 @@ struct EventCount {
     /// Counts the wakes. Only written under the mutex, but also read without it.
     generation: AtomicU64,
 
-    /// The workers that sleep or are about to.
+    /// The workers that sleep or are about to. On cache lines of its own, because every add reads it.
     num_waiters: CacheLine<AtomicU32>,
 }
 
@@ -127,6 +129,7 @@ impl EventCount {
         // Relaxed: the fence does the ordering.
         let num_waiters = self.num_waiters.0.load(Ordering::Relaxed);
 
+        // The common case: everybody is awake, and the add needs no mutex.
         if num_waiters == 0 {
             return;
         }
@@ -256,6 +259,7 @@ impl WorkerPool<'_> {
 
     fn run_worker(&self, mut context: WorkContext<'_>) {
         loop {
+            // Drain the tree. A miss does not mean that it is empty, so only several in a row count.
             let mut num_misses = 0;
 
             while num_misses < NUM_MISSES_BEFORE_SLEEP {
@@ -311,7 +315,7 @@ fn main() {
         .collect();
     let frame_joblets: Vec<_> = frame_jobs.iter().map(Job::joblet).collect();
 
-    // One subtree per thread.
+    // One subtree per thread. The plain `try_remove` looks at all of them, so the event count is safe with any number.
     let num_threads = num_threads();
     let num_workers = num_threads - 1;
     let tree = WorkTree::new(num_threads).expect("no memory for the tree");
@@ -343,6 +347,7 @@ fn main() {
             // SAFETY: the jobs outlive the tree and stay where they are. The last frame is done, so its jobs are out of
             // the tree. The priority is below 4.
             unsafe { tree.add_batch(&mut render_context, &frame_joblets, Priority::High.into()) };
+            // Up to one worker per job of the batch.
             pool.event_count.notify(NUM_FRAME_JOBS);
 
             for job in background_jobs {
@@ -357,6 +362,7 @@ fn main() {
             }
         }
 
+        // The scope waits for the workers to end. The background jobs that they leave run below.
         pool.event_count.stop();
     });
 
@@ -366,6 +372,7 @@ fn main() {
     // The workers are gone and may have left background jobs. Without other threads, a miss means that nothing is left.
     while pool.run_one(&mut render_context) {}
 
+    // The workers flushed their contexts when they ended. With this one, every free entry is back for the statistics.
     render_context.flush();
 
     let num_frame_jobs_run = pool.num_frame_jobs_run.load(Ordering::Relaxed);

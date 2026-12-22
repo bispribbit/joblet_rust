@@ -91,9 +91,14 @@ trait Layout: 'static {
     ) -> Option<Tree<N, S>>;
 }
 
+/// No level above the subtree. Such a tree has one subtree, whatever number it is asked for, so both contexts of a test
+/// share it.
 struct OneSubtree;
+/// One root mask above the subtrees.
 struct OneRoot;
+/// A domain for each subtree, so that every publish and every clear crosses the top level.
 struct DomainPerSubtree;
+/// All subtrees in one domain, so that they share its bit at the top.
 struct OneDomain;
 
 impl Layout for OneSubtree {
@@ -213,6 +218,8 @@ impl<const N: usize, S: TreeSettings<Handle = Handle>> World<N, S> {
             removed_mask |= bit;
         };
 
+        // What the threads removed, and then what is left. Nobody else runs any more, so the drain finds every joblet
+        // that can be reached.
         removed.iter().copied().flatten().for_each(&mut record);
         while let Some(joblet) = self.tree.try_remove(&mut drain_context) {
             record(joblet);
@@ -223,6 +230,8 @@ impl<const N: usize, S: TreeSettings<Handle = Handle>> World<N, S> {
         other_context.flush();
         self.assert_empty();
 
+        // Refill to the capacity, to check that every free entry can be reached through the free masks. A stranded free
+        // bit makes an add spill early.
         let refill: Box<[Joblet]> = (0..capacity).map(|_| Joblet::new()).collect();
         for joblet in &refill {
             // SAFETY: the joblets are in no tree, and leave this one below.
@@ -318,7 +327,10 @@ layout_tests! {
     idle_wake_relaxed_walk(check_idle_wake, true)
 }
 
-/// One thread adds to the leaf that the other one empties. The repair of the parent bits must not strand the joblet.
+/// The bits of the parents of a work mask are written unconditionally.
+///
+/// One thread adds to the leaf that the other one empties: that one removes the joblet that was there, and clears the
+/// bits of the leaf in the masks above. The repair of the parent bits must not strand the new joblet.
 fn check_work_mask_strand<L: Layout, const DEFER_CLEAR: bool>() {
     let world = World::<2, Tiny<L, NoIdleWake, DEFER_CLEAR, true, false, 2>>::new::<L>(2, 2);
     let mut context_0 = world.context(0);
@@ -339,11 +351,16 @@ fn check_work_mask_strand<L: Layout, const DEFER_CLEAR: bool>() {
 }
 
 /// A removal leaves the work bit of its cached leaf set, and the same thread adds again while a thief sees the stale
-/// bit and clears it.
+/// bit and clears it. No joblet of either priority may be stranded, and no free entry may leak.
+///
+/// With two subtrees, the clear is deferred because the context still adds to that leaf, and because its subtree holds
+/// no work of a lower priority. With one, it holds the other joblet.
 fn check_deferred_leaf_clear<L: Layout>() {
     let world = World::<2, Tiny<L, NoIdleWake, true, true, false, 2>>::new::<L>(2, 3);
     let mut context_0 = world.context(0);
     let mut context_1 = world.context(1);
+    // Priority 0 goes to subtree 0, into the leaf that the context caches. Priority 1 goes to subtree 1, if there is
+    // one.
     world.add_joblet(&mut context_0, 0, 0);
     world.add_joblet(&mut context_1, 1, 1);
 
@@ -359,11 +376,16 @@ fn check_deferred_leaf_clear<L: Layout>() {
     world.finish(context_1, context_0, 0b111, &[removed_0, removed_1]);
 }
 
-/// An add finds a leaf full and clears its free bit while a removal gives an entry of that leaf back.
+/// The free masks follow the same rule. An add finds a leaf full and clears its free bit while a removal gives an entry
+/// of that leaf back.
+///
+/// The refill after that shows that the free bit of the leaf did not stay clear.
 fn check_free_mask_strand<L: Layout>() {
     let world = World::<2, Tiny<L, NoIdleWake, false, false, false, 2>>::new::<L>(2, 3);
     let mut context_0 = world.context(0);
     let mut context_1 = world.context(1);
+    // Fill both entries of the first leaf, which also empties the add cache of the context. The free bit of the leaf
+    // stays set until a scan finds the leaf full.
     world.add_joblet(&mut context_0, 0, 0);
     world.add_joblet(&mut context_0, 1, 0);
 
@@ -378,12 +400,14 @@ fn check_free_mask_strand<L: Layout>() {
     world.finish(context_0, context_1, 0b111, &[removed]);
 }
 
-/// An add spills while a removal finds the spill list empty and clears the stale spill masks.
+/// An add spills while a removal finds the spill list empty and clears the stale spill masks. The clear reads the count
+/// of spilled joblets again after that, with a `fetch_add(0)`, and must not strand the joblet.
 fn check_spill_counts<L: Layout>() {
     let world = World::<2, Tiny<L, NoIdleWake, false, false, false, 1>>::new::<L>(1, 4);
     let mut context_0 = world.context(0);
     let mut context_1 = world.context(0);
-    // Two resident joblets and a spilled one, which takes the entry of the one removed here.
+    // The subtree has two entries: two resident joblets and a spilled one, which takes the entry of the one removed
+    // here. The tree is still full after that, and no joblet is spilled any more, but the spill masks are still set.
     world.add_joblet(&mut context_0, 0, 0);
     world.add_joblet(&mut context_0, 1, 0);
     world.add_joblet(&mut context_0, 2, 0);
@@ -416,11 +440,13 @@ fn park<const N: usize, S: TreeSettings<Handle = Handle>>(
         let num_waiters = loom::sync::Arc::clone(&num_waiters);
         move || {
             drop(world.add_joblet(&mut context_0, joblet_index, 1));
+            // As in `notify_after_add` of `park.rs`: the fence is between the add and the load of the waiters.
             fence(SeqCst);
             (num_waiters.load(Relaxed) != 0, context_0)
         }
     });
     let worker = thread::spawn(move || {
+        // As in `prepare_wait` of `park.rs`: announce first, then look at the tree for the last time.
         num_waiters.fetch_add(1, SeqCst);
         fence(SeqCst);
         (remove(world.tree, &mut context_1), context_1)
@@ -435,6 +461,7 @@ fn park<const N: usize, S: TreeSettings<Handle = Handle>>(
     world.finish(context_1, context_0, 1 << joblet_index, &[removed]);
 }
 
+/// The joblet has priority 1. With two subtrees, it is not in the one of the worker.
 fn check_park_event_count<L: Layout, const RELAXED_WALK: bool>() {
     let world = World::<2, Tiny<L, NoIdleWake, true, true, RELAXED_WALK, 2>>::new::<L>(2, 1);
 
@@ -447,10 +474,12 @@ fn check_park_event_count<L: Layout, const RELAXED_WALK: bool>() {
     );
 }
 
-/// The worker has to go past the bit of priority 0 that a deferred clear left set.
+/// The worker has to go past the bit of priority 0 that a deferred clear left set. With one subtree, that removal
+/// misses in the drain, and must go on to priority 1.
 fn check_park_after_stale_bit<L: Layout, const RELAXED_WALK: bool>() {
     let world = World::<2, Tiny<L, NoIdleWake, true, true, RELAXED_WALK, 2>>::new::<L>(2, 2);
     let mut context_1 = world.context(1);
+    // From the leaf that the context adds to, so that the clear of the bit is deferred.
     world.add_joblet(&mut context_1, 0, 0);
     assert!(world.try_remove(&mut context_1).is_some());
 
@@ -459,7 +488,8 @@ fn check_park_after_stale_bit<L: Layout, const RELAXED_WALK: bool>() {
     });
 }
 
-/// As above with a mask of priorities, for which a worker tries once more than the mask has priorities.
+/// As above with a mask of priorities, for which a worker tries once more than the mask has priorities, because each
+/// stale bit can make it miss.
 fn check_park_masked_event_count<L: Layout>() {
     let world = World::<2, Tiny<L, NoIdleWake, true, true, false, 2>>::new::<L>(2, 2);
     let mut context_1 = world.context(1);
@@ -471,11 +501,13 @@ fn check_park_masked_event_count<L: Layout>() {
     );
 
     park(world, world.context(0), context_1, 1, |tree, context| {
+        // Two priorities, so three attempts.
         (0..3).find_map(|_| tree.try_remove_masked(context, 0b11, u64::MAX))
     });
 }
 
-/// The same guarantee with the idle mask of the tree instead of a count of waiters.
+/// The same guarantee with the idle mask of the tree instead of a count of waiters: either the last removal takes the
+/// joblet, or the producer claims the subtree of the worker to wake it.
 fn check_idle_wake<L: Layout, const RELAXED_WALK: bool>() {
     let world = World::<2, Tiny<L, IdleWake, true, true, RELAXED_WALK, 2>>::new::<L>(2, 1);
     let mut context_0 = world.context(0);
@@ -523,6 +555,14 @@ fn try_park<L: Layout, const CHECK_CONTAINS: bool>(
 
 /// The last removal of a worker clears a stale bit for a moment, in which a second worker wakes for a joblet, misses it
 /// and goes back to sleep. The first one then has to look at the tree once more: `contains`.
+///
+/// The tree has one priority, and two subtrees of one leaf. One thread is worker T of subtree 0: it announces that it
+/// is idle, tries a last removal, and looks at `contains` before it sleeps. The other thread is the producer, which
+/// adds a joblet to subtree 0 and prefers to claim subtree 1. If it does, the thread goes on as worker W of subtree 1,
+/// which wakes up, looks for the joblet, and parks again when it misses.
+///
+/// Without `contains`, W can do all of this while T has the bit cleared. T then restores the bit, and sleeps with the
+/// joblet stranded. `contains` runs after that clear is over, so T sees the joblet.
 fn check_idle_wake_two_workers<L: Layout, const CHECK_CONTAINS: bool>() {
     let world = World::<1, Tiny<L, IdleWake, true, true, false, 1>>::new::<L>(2, 3);
     let mut context_t = world.context(0);
@@ -537,6 +577,7 @@ fn check_idle_wake_two_workers<L: Layout, const CHECK_CONTAINS: bool>() {
     assert!(world.try_remove(&mut producer_context).is_some());
     assert!(world.try_remove(&mut context_t).is_some());
     assert!(world.contains(1), "the bit of the leaf is stale");
+    // Worker W sleeps already.
     world.announce_idle(&context_w);
 
     let worker_t = thread::spawn(move || {
@@ -548,6 +589,7 @@ fn check_idle_wake_two_workers<L: Layout, const CHECK_CONTAINS: bool>() {
         producer_context.flush();
         let result = match world.claim_idle_worker(idle_mask, 1 << 1, u64::MAX) {
             Some(0) => (None, true),
+            // Worker W wakes up, looks for work, and tries to park again.
             Some(_) => match world.try_remove(&mut context_w) {
                 None => try_park::<L, CHECK_CONTAINS>(world, &mut context_w),
                 removed => (removed, true),
@@ -559,6 +601,7 @@ fn check_idle_wake_two_workers<L: Layout, const CHECK_CONTAINS: bool>() {
 
     let ((removed_t, is_t_awake), context_t) = worker_t.join().unwrap();
     let ((removed_w, is_w_awake), context_w) = producer_and_w.join().unwrap();
+    // Both workers must not sleep while the joblet is still in the tree.
     assert!(
         is_t_awake || is_w_awake,
         "both workers sleep next to a joblet"

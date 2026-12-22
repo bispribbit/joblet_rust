@@ -4,8 +4,10 @@
 
 //! Port of `tests/sources/test_joblet_tree_spill_order.cpp`.
 //!
-//! A spill list hands its joblets back oldest first. The interface does not promise that, but without it a steady
-//! backlog would bury the oldest joblets. The order only shows through the entries that the spilled joblets get.
+//! A spill list hands its joblets back oldest first within a priority. The interface does not promise that, but without
+//! it a steady backlog would bury the oldest joblets. The order does not show directly, because each removal hands its
+//! entry to a spilled joblet, only through the entries that the spilled joblets get. The first test also relies on the
+//! order in which a descent scans the entries.
 
 #![expect(
     clippy::tests_outside_test_module,
@@ -32,7 +34,8 @@ variant_tests! {
 
 const NUM_SPILLED: u32 = 512;
 
-/// Adds every joblet at one priority, so that the last [`NUM_SPILLED`] spill in the order of their adds.
+/// Adds every joblet at one priority, so that the last [`NUM_SPILLED`] spill in the order of their adds: there is
+/// nothing less important to evict.
 fn overfill<S: TestSettings>(
     tree: &TestTree<S>,
     context: &mut TestContext<'_, S>,
@@ -55,7 +58,8 @@ fn drains_a_spill_list_in_order_single_threaded<S: TestSettings>() {
     overfill(&tree, &mut context, &joblets);
 
     // A removal moves its scan past the entry before a spilled joblet gets it. The first 512 removals so seat the
-    // spilled joblets behind the scan, which reaches them after the last resident one, in the order of the list.
+    // spilled joblets in the entries 0 to 511, behind the scan. The other removals drain the entries from 512 on, wrap
+    // around to entry 0, and return the 512 joblets in the order of the list.
     let removed = drain(&tree, &mut context, &joblets);
     assert_eq!(removed.len(), joblets.len() as usize);
 
@@ -64,6 +68,7 @@ fn drains_a_spill_list_in_order_single_threaded<S: TestSettings>() {
         residents.iter().copied().eq(0..num_resident),
         "the resident joblets come back in the order of their entries"
     );
+    // A stack would return them in the reverse order.
     assert!(
         spilled.iter().copied().eq(num_resident..joblets.len()),
         "the spilled joblets come back oldest first"
@@ -79,12 +84,14 @@ fn returns_every_spilled_joblet_under_a_steady_backlog<S: TestSettings>() {
 
     overfill(&tree, &mut context, &joblets);
 
-    // Every pass seats one spilled joblet and spills the one that it removed. A stack would only ever reach the
-    // residents and one spilled joblet.
+    // The backlog stays the same: every pass seats one spilled joblet and spills the one that it removed. Four rounds
+    // over all joblets are enough for a list to reach every one. A stack would only ever reach the residents and one
+    // spilled joblet.
     let num_passes = 4 * joblets.len();
 
     let mut seen: Vec<_> = (0..num_passes)
         .map_while(|_| {
+            // One thread alone never misses while there is work. The check of the count reports it if it does.
             let joblet = tree.try_remove(&mut context)?;
             add(&tree, &mut context, joblet, Priority::Normal.into());
             Some(joblets.index_of(joblet))
@@ -92,6 +99,7 @@ fn returns_every_spilled_joblet_under_a_steady_backlog<S: TestSettings>() {
         .collect();
     assert_eq!(seen.len(), num_passes as usize, "a removal missed");
 
+    // Every joblet has to run at least once.
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(seen.len(), joblets.len() as usize, "distinct joblets");

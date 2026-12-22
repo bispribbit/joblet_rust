@@ -4,9 +4,10 @@
 
 //! The smallest program: one thread adds jobs, takes them back, and runs them through a function pointer.
 //!
-//! A tree schedules joblets and runs nothing. A job embeds a [`Joblet`] next to its own data, and the loop that removes
-//! it decides how to run it. Read this example first: `vtable_dispatch`, `joblet_as_member` and `tagged_dispatch` only
-//! change what a job looks like and how it is run.
+//! A tree schedules joblets and runs nothing. A [`Joblet`] only holds one word of state for the tree, so the program
+//! brings both the data and the way to run it. Here, a job embeds a joblet next to its own data and a function pointer,
+//! which the loop that removes it calls. Read this example first: `vtable_dispatch`, `joblet_as_member` and
+//! `tagged_dispatch` only change what a job looks like and how it is run.
 
 #![expect(
     unsafe_code,
@@ -43,10 +44,11 @@ fn main() {
         })
         .collect();
 
-    // Four priorities, and one subtree because there is one thread.
+    // Four priorities, as many as `Priority` names. One subtree, because there is one thread: it holds 4096 entries.
     let tree: Tree<4> = Tree::new(1).expect("out of memory");
 
-    // Every thread that uses the tree has a context of its own.
+    // Every thread that uses the tree has a context of its own. It caches free entries and remembers where the last
+    // removal stopped, so two threads cannot share one.
     let mut context = ThreadContext::new(&tree);
 
     for job in &mut jobs {
@@ -69,7 +71,8 @@ fn main() {
         num_run += 1;
     }
 
-    // The context keeps some free entries to itself. Return them before looking at the statistics.
+    // The context keeps some free entries to itself. Return them before looking at the statistics, which do not count
+    // them as free until then.
     context.flush();
     let stats = tree.stats();
 

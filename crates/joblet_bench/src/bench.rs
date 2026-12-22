@@ -38,15 +38,25 @@ use joblet::{
     Tree, TreeSettings, tree_settings,
 };
 
+/// The operations of a timed batch. A batch spreads the cost of the clock, and keeps the setup out of the measured
+/// time. It is smaller than a subtree of 4096 entries, so that the rows of the common paths never get to those of a
+/// full tree.
 const BATCH_SIZE: usize = 2048;
+/// The same for a full tree: smaller, because the setup fills the tree again for every batch.
 const COLD_BATCH_SIZE: usize = 1024;
+/// The pairs between two looks at the clock, which costs more than an operation of the tree.
 const OPS_PER_DEADLINE_CHECK: u64 = 256;
+/// The misses in a row that end a drain. They are part of the measured time, so there are few of them, but enough to
+/// get over a race that another thread won.
 const MAX_DRAIN_ATTEMPTS: u32 = 64;
+/// The priority of the rows that do not look at priorities: 0 is realtime, 1 high, 2 normal and 3 low.
 const NORMAL: u32 = 2;
+/// The entries of a subtree.
 const SUBTREE_CAPACITY: usize = 4096;
 
 type Handle = NonNull<Joblet>;
 
+// The other two topologies: a single subtree without root masks, and domains between the subtrees and the root.
 tree_settings! {
     struct Single {
         type Topology = SingleSubtree;
@@ -118,6 +128,9 @@ fn pin_thread(thread_index: u32) {
 #[repr(align(128))]
 struct Padded<T>(T);
 
+/// Lets several threads start and end a measured window together.
+///
+/// It spins with a hint to the processor, because a thread that sleeps or yields takes long to come back.
 struct SpinBarrier {
     num_threads: u32,
     num_waiting: Padded<AtomicU32>,
@@ -148,7 +161,7 @@ impl SpinBarrier {
     }
 }
 
-/// A job of one line, so that a pool causes no false sharing.
+/// A job of one line, so that a pool causes no false sharing: jobs move between cores in the rows with several threads.
 #[repr(C, align(128))]
 struct Job {
     joblet: Joblet,
@@ -156,7 +169,8 @@ struct Job {
     num_pending: AtomicU32,
 }
 
-/// A job without padding for the rows with one thread.
+/// A job without padding for the rows with one thread, whose pools get much smaller this way, and for the steal of a
+/// batch, where the producer is done before the other thread starts.
 #[repr(C)]
 struct SmallJob {
     joblet: Joblet,
@@ -316,6 +330,9 @@ fn remove_all_masked<S: BenchSettings>(
     count
 }
 
+/// Time per add into the subtree of the context, without other threads.
+///
+/// Every priority does the same writes, so the four rows of `bm_add` should show the same time.
 fn bench_add<S: BenchSettings>(min_seconds: f64, priority: u32) -> anyhow::Result<f64> {
     let jobs = new_jobs::<SmallJob>(BATCH_SIZE);
     let tree = new_tree::<S>(1)?;
@@ -345,6 +362,11 @@ fn add_runs(
     }
 }
 
+/// Time per joblet of adds in runs, to compare with `bm_add`.
+///
+/// A run of 1 is the control: what it takes more than `bm_add` is the price of the interface. A leaf holds 64 entries,
+/// so a longer run is split, which is part of the measurement. The pointers are collected before the clock starts, but
+/// reading them is part of the cost.
 fn bench_add_batch(min_seconds: f64, run_length: usize) -> anyhow::Result<f64> {
     let jobs = new_jobs::<SmallJob>(BATCH_SIZE);
     let joblets: Vec<Handle> = jobs.iter().map(BenchJob::handle).collect();
@@ -365,6 +387,7 @@ fn bench_add_batch(min_seconds: f64, run_length: usize) -> anyhow::Result<f64> {
 #[inline(never)]
 fn run_pairs<S: BenchSettings>(tree: &BenchTree<S>, context: &mut Context<'_, S>) {
     for _ in 0..BATCH_SIZE {
+        // Adds back the joblet that it got, because that is not always the one that it added last.
         let Some(joblet) = tree.try_remove(context) else {
             std::process::abort()
         };
@@ -373,11 +396,16 @@ fn run_pairs<S: BenchSettings>(tree: &BenchTree<S>, context: &mut Context<'_, S>
     }
 }
 
+/// Time per pair of a removal and an add, as of a task that schedules itself again.
+///
+/// `num_resident` is the number of other joblets in the same leaf of 64 entries. With 0, every removal empties the
+/// leaf. With 63, the leaf never empties, so the pair is a reservation and a publish and little else.
 fn bench_pair<S: BenchSettings>(min_seconds: f64, num_resident: usize) -> anyhow::Result<f64> {
     let jobs = new_jobs::<SmallJob>(num_resident + 1);
     let tree = new_tree::<S>(1)?;
     let mut context = ThreadContext::with_subtree(&tree, 0);
     let mut total = Total::new(min_seconds);
+    // A new subtree hands out its entries in order, so all the joblets are in one leaf.
     add_all(&tree, &mut context, &jobs, NORMAL);
 
     while !total.is_done() {
@@ -390,6 +418,11 @@ fn bench_pair<S: BenchSettings>(min_seconds: f64, num_resident: usize) -> anyhow
     Ok(total.ns_per_op())
 }
 
+/// Time per removal from the subtree of the context, which is filled off the clock.
+///
+/// A removal looks at one priority after the other: realtime is the first test, low the last one. With a
+/// `priority_mask`, this measures the masked removal, which has a walk of its own: with all the priorities, or with the
+/// only one that has work.
 fn bench_remove_hit<S: BenchSettings>(
     min_seconds: f64,
     priority: u32,
@@ -407,6 +440,7 @@ fn bench_remove_hit<S: BenchSettings>(
             None => remove_all(&tree, &mut context),
             Some(priority_mask) => remove_all_masked(&tree, &mut context, priority_mask),
         };
+        // The miss that ends the loop is in the measured time. One miss in a batch of hits does not show.
         total.add(start.elapsed(), count);
     }
 
@@ -420,6 +454,10 @@ fn miss<S: BenchSettings>(tree: &BenchTree<S>, context: &mut Context<'_, S>) {
     }
 }
 
+/// Time per removal from an empty tree, which is what a worker does that polls for work.
+///
+/// It looks at the subtree, at the root and for spilled joblets, and reserves nothing. A tree of a single subtree has
+/// no root to look at.
 fn bench_remove_miss<S: BenchSettings>(min_seconds: f64) -> anyhow::Result<f64> {
     let tree = new_tree::<S>(1)?;
     let mut context = ThreadContext::with_subtree(&tree, 0);
@@ -434,6 +472,7 @@ fn bench_remove_miss<S: BenchSettings>(min_seconds: f64) -> anyhow::Result<f64> 
     Ok(total.ns_per_op())
 }
 
+/// The masks are arguments of a function that is not inlined, to hide their values from the optimizer.
 #[inline(never)]
 fn miss_masked(
     tree: &BenchTree<DefaultSettings>,
@@ -449,7 +488,10 @@ fn miss_masked(
     }
 }
 
-/// With `is_held`, the only work is outside the steal mask.
+/// Time per masked removal that finds nothing, with all the priorities in the mask or with one.
+///
+/// With `is_held`, the only work is outside the steal mask. This is what a worker pays that waits before it steals from
+/// farther away.
 fn bench_remove_miss_masked(
     min_seconds: f64,
     priority_mask: u32,
@@ -481,6 +523,13 @@ fn bench_remove_miss_masked(
 }
 
 /// Fills the subtree of the context, and times the adds that find it full.
+///
+/// Compare the rows with `bm_add` to see what a full tree costs:
+///
+/// * `bm_add_borrow`: a second subtree has free entries, and every add borrows one.
+/// * `bm_add_evict`: the residents are less important, and every add spills one of them and takes its entry.
+/// * `bm_add_spill`: the residents are more important. Every add looks in vain for a joblet of low priority to evict,
+///   and is spilled itself. An add at low priority would skip that search.
 fn bench_add_full(
     min_seconds: f64,
     num_subtrees: u32,
@@ -517,6 +566,8 @@ fn remove_some(
     count
 }
 
+/// Time per removal while joblets wait on a spill list: every one hands its entry to a spilled joblet, and publishes
+/// that. Compare with `bm_remove_hit`.
 fn bench_remove_drains_spill(min_seconds: f64) -> anyhow::Result<f64> {
     let jobs = new_jobs::<SmallJob>(SUBTREE_CAPACITY + COLD_BATCH_SIZE);
     let (residents, spilled) = jobs.split_at(SUBTREE_CAPACITY);
@@ -546,6 +597,7 @@ fn bench_boost(min_seconds: f64) -> anyhow::Result<f64> {
     let mut total = Total::new(min_seconds);
 
     while !total.is_done() {
+        // This one keeps the others waiting. A boost does nothing for work that has nothing more important before it.
         add_all(&tree, &mut context, important, 0);
         add_all(&tree, &mut context, waiting, 3);
         let mut num_boosted = 0;
@@ -563,6 +615,10 @@ fn bench_boost(min_seconds: f64) -> anyhow::Result<f64> {
 // Several threads
 
 /// One thread adds a batch, another one steals it all: the cost of a steal from a warm line of another core.
+///
+/// The subtree of the thief is empty, so every call goes on to the root and pulls the lines of the leaf over. The rows
+/// differ in the masks on the way: those of the root alone, of the root and one domain, or of the root and a domain per
+/// thread, where a drain clears two levels.
 fn bench_steal<S: BenchSettings>(
     min_seconds: f64,
     tree: Option<BenchTree<S>>,
@@ -605,6 +661,7 @@ const fn shared_result() -> core::sync::atomic::AtomicU64 {
     core::sync::atomic::AtomicU64::new(0)
 }
 
+/// A xorshift generator, which stays in a register and costs little.
 #[inline(always)]
 const fn next_random(state: &mut u32) -> u32 {
     *state ^= *state << 13;
@@ -613,12 +670,15 @@ const fn next_random(state: &mut u32) -> u32 {
     *state
 }
 
+/// The priorities that an add draws from: all normal, a frame of a game with 1 realtime, 2 high, 8 normal and 5 low,
+/// and a quarter of each, which is the worst case for the contention on the masks.
 const MIXES: [[u32; 16]; 3] = [
     [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
     [0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3],
     [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3],
 ];
 
+/// Removes a joblet and adds it back until the deadline. Returns the number of pairs.
 #[inline(never)]
 fn run_window<S: BenchSettings, const IS_MIXED: bool>(
     tree: &BenchTree<S>,
@@ -635,6 +695,8 @@ fn run_window<S: BenchSettings, const IS_MIXED: bool>(
                     break joblet;
                 }
             };
+            // A new priority for every add. If the joblets kept theirs, only the most important ones would go around,
+            // and the others would sit in the tree.
             let priority = if IS_MIXED {
                 mix[(next_random(&mut random) % 16) as usize]
             } else {
@@ -652,6 +714,15 @@ fn run_window<S: BenchSettings, const IS_MIXED: bool>(
 
 /// Every thread removes a joblet and adds it back for a fixed time. Returns the time divided by the pairs of all the
 /// threads: the inverse of the throughput.
+///
+/// The window has a fixed time and not a fixed number of pairs. Otherwise, the threads that finish first would spin at
+/// the barrier and take the cores from the late ones.
+///
+/// With a subtree per thread, every thread finds its work at home. `num_resident` joblets per thread fill one leaf (64)
+/// or a quarter of the subtree (1024), or leave a leaf that every removal empties (1). With one subtree for all
+/// (`bm_scaling_aliased`), the threads walk the same masks and race for the same joblets.
+///
+/// With a mix, removals take the important work first, so the residents drift toward the lower priorities.
 fn bench_scaling<S: BenchSettings, const IS_MIXED: bool>(
     min_seconds: f64,
     num_threads: u32,
@@ -695,6 +766,8 @@ fn bench_scaling<S: BenchSettings, const IS_MIXED: bool>(
 }
 
 /// Removes joblets until the tree stays empty for a number of attempts.
+///
+/// One miss is not enough: a removal can lose a race while there is work left.
 #[inline(always)]
 fn drain_shared<S: BenchSettings>(tree: &BenchTree<S>, context: &mut Context<'_, S>) {
     let mut attempt = 0;
@@ -707,6 +780,14 @@ fn drain_shared<S: BenchSettings>(tree: &BenchTree<S>, context: &mut Context<'_,
 }
 
 /// One thread or all of them add `burst` joblets each, and then the consumers drain the tree together.
+///
+/// With one producer (`bm_scaling_steal`), the subtrees of the consumers are empty, so every removal goes through the
+/// root and contends for the leaves of the producer. Its batch fits in one subtree, so no add has to borrow.
+///
+/// With a burst per thread (`bm_scaling_burst`), this is the time to get the tree empty, as with the bursts of a real
+/// program. A removal sees in the masks of the root that nothing is left, whatever the size of the burst was.
+///
+/// Only the drain is measured. The barrier makes sure that everything is in the tree before it starts.
 fn bench_drain(
     min_seconds: f64,
     num_threads: u32,
@@ -766,6 +847,7 @@ fn bench_evict_contended(min_seconds: f64, num_threads: u32) -> anyhow::Result<f
         let (residents, added) =
             jobs[first_job..first_job + num_per_thread].split_at(SUBTREE_CAPACITY);
         loop {
+            // Hands the cached entries back, so that the subtrees have no free entry left once they are filled.
             context.flush();
             barrier.wait();
             for job in residents {
@@ -773,6 +855,8 @@ fn bench_evict_contended(min_seconds: f64, num_threads: u32) -> anyhow::Result<f
             }
             barrier.wait();
             let start = Instant::now();
+            // Every subtree is full since the last barrier. Without it, an add could borrow an entry from a slower
+            // thread.
             for job in added {
                 add_job(&tree, &mut context, job, 1);
             }
@@ -797,6 +881,9 @@ fn bench_evict_contended(min_seconds: f64, num_threads: u32) -> anyhow::Result<f
 }
 
 /// A binary tree of jobs: running one adds its two children. Time per job.
+///
+/// The threads share the tree of jobs, and get their part of it by stealing. Misses are normal while few jobs are
+/// ready, so the end of a round is a count of the leaves and not a number of misses.
 fn bench_fork_join(min_seconds: f64, num_threads: u32) -> anyhow::Result<f64> {
     const NUM_JOBS: u32 = (1 << 15) - 1;
 
@@ -816,6 +903,7 @@ fn bench_fork_join(min_seconds: f64, num_threads: u32) -> anyhow::Result<f64> {
             barrier.wait();
             let start = Instant::now();
             if thread_index == 0 {
+                // In the measured time, because it is part of the traversal.
                 add_job(&tree, &mut context, &jobs[0], NORMAL);
             }
             while num_leaves_left.0.load(Acquire) != 0 {
@@ -858,6 +946,8 @@ fn add_ready_jobs(
 ) {
     for offset in 0..3 {
         let next = &next_jobs[(column + STENCIL_WIDTH - 1 + offset) % STENCIL_WIDTH];
+        // Release publishes what this job wrote. Acquire shows the last of the three what the others wrote, before it
+        // adds the next job.
         if next.num_pending.fetch_sub(1, AcqRel) == 1 {
             add_job(tree, context, next, NORMAL);
         }
@@ -865,6 +955,9 @@ fn add_ready_jobs(
 }
 
 /// A stencil of 64 jobs a step: a job runs once its three neighbors of the step before did. Time per job.
+///
+/// A job adds the ones that it makes ready, so the number of joblets in the tree goes up and down. Misses are normal
+/// between two steps. Adding the first step is in the measured time, which is less than 1% of the jobs.
 fn bench_task_graph_stencil(min_seconds: f64, num_threads: u32) -> anyhow::Result<f64> {
     const NUM_JOBS: usize = STENCIL_WIDTH * 256;
 
@@ -920,6 +1013,9 @@ fn bench_task_graph_stencil(min_seconds: f64, num_threads: u32) -> anyhow::Resul
 }
 
 /// Producers add while one consumer removes. Time per joblet.
+///
+/// The consumer has a subtree of its own that stays empty, so it steals every joblet, while the producers add to
+/// theirs. In a tree of a single subtree, all the threads share that one, and there is no root level.
 fn bench_mpsc<S: BenchSettings>(min_seconds: f64, num_producers: u32) -> anyhow::Result<f64> {
     const NUM_PER_PRODUCER: usize = 1024;
 
@@ -1004,6 +1100,7 @@ pub fn run(options: &Options<'_>) -> anyhow::Result<()> {
     options.row("bm_topology_add/multi_domain", |time| {
         bench_add::<Multi>(time, NORMAL)
     })?;
+    // Every length divides the batch size, so that each row adds as many joblets.
     for run_length in [1, 8, 64, 256] {
         options.row(&format!("bm_add_batch/run:{run_length}"), |time| {
             bench_add_batch(time, run_length)

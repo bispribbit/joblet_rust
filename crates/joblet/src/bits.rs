@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT (see LICENSE)
 
 //! Bit scans, and the lanes of the descent bias.
+//!
+//! The tree and the contexts both write the bias, so its layout is defined once, here.
 
 /// Returns a mask with every bit at or above `lane` set.
 ///
@@ -16,34 +18,49 @@ pub fn lane_and_above_mask(lane: u32) -> u64 {
 
 /// Returns the lowest set bit of `mask` at or above the lane, or wraps to its lowest set bit.
 ///
-/// Returns an isolated bit rather than an index because the reservation needs the bit first. Do not replace this
-/// with a rotate: it keeps both the lane and its negation live at each level.
+/// The caller computes `at_or_above_lane_mask` beforehand, see [`lane_and_above_mask`], which saves a shift per scan.
+///
+/// Returns an isolated bit rather than an index because the reservation and the clear of the parent masks need the bit
+/// first. Callers compute the index after the reservation, which keeps it off the dependency chain of the atomic.
+///
+/// Do not replace this with a rotate: it is about 0.3ns slower in C++, because it keeps both the lane and its negation
+/// live at each level.
 #[inline(always)]
 pub fn scan_bit_from(mask: u64, at_or_above_lane_mask: u64) -> u64 {
+    // Callers check for an empty mask before they call this.
     joblet_assert!(mask != 0, "mask must not be zero");
 
     let at_or_above = mask & at_or_above_lane_mask;
+    // Wrap to the lowest set bit when no bit is set at or above the lane.
     let candidate = if at_or_above != 0 { at_or_above } else { mask };
 
     candidate.isolate_lowest_one()
 }
 
 /// Returns up to `num_wanted` set bits of `mask`, from the lane upward and then from bit 0.
+///
+/// Batch adds reserve several free entries with this mask in one read-modify-write, and bulk steals several joblets.
+/// The lane of each thread spreads concurrent adds across different bits of the same leaf.
+///
+/// No single instruction extracts the lowest set bits, so this loop builds the mask in registers before the atomic.
 #[inline]
 pub fn scan_bits_from(mask: u64, at_or_above_lane_mask: u64, mut num_wanted: u32) -> u64 {
+    // Callers check for an empty mask before they call this.
     joblet_assert!(mask != 0, "mask must not be zero");
 
+    // The bits at or above the lane first, then the ones below it, in the order of `scan_bit_from`.
     let mut candidates = mask & at_or_above_lane_mask;
     let mut wrapped = mask & !at_or_above_lane_mask;
     let mut selected = 0;
 
     while num_wanted != 0 {
         if candidates == 0 {
-            // Wrap to the bits below the lane, once.
+            // Wrap to the bits below the lane, once: the loop stops when both are empty.
             candidates = wrapped;
             wrapped = 0;
 
             if candidates == 0 {
+                // The mask has fewer than `num_wanted` bits.
                 break;
             }
         }
@@ -59,6 +76,8 @@ pub fn scan_bits_from(mask: u64, at_or_above_lane_mask: u64, mut num_wanted: u32
 }
 
 /// Returns true if `mask` has at least `NUM_BITS` set bits, with a short chain of lowest-bit clears.
+///
+/// This does not count the bits because baseline x86-64 lacks POPCNT. `NUM_BITS` is a constant, so the loop unrolls.
 #[inline(always)]
 pub fn has_at_least_bits<const NUM_BITS: u32>(mut mask: u64) -> bool {
     const { assert!(NUM_BITS != 0, "NUM_BITS must not be zero") };
@@ -91,6 +110,9 @@ pub const fn low_bits_mask(num_bits: u32) -> u64 {
 /// The lanes of a descent bias: a flat entry index split into its joblet, its leaf and its subtree.
 ///
 /// Adding 1 to a bias advances it and carries from lane to lane.
+///
+/// The joblet lane is in the lowest bits, the leaf lane above it, and the subtree lane starts where the entries of a
+/// subtree end.
 pub struct BiasLayout {
     joblet_mask: u32,
     leaf_shift: u32,
@@ -100,6 +122,8 @@ pub struct BiasLayout {
 }
 
 impl BiasLayout {
+    /// Every level must be a power of 2, so that the lanes align with a flat entry index. A leaf and a subtree must
+    /// also fit in one mask of 64 bits. In a tree of several domains, the subtree lane covers the two masks above.
     pub(crate) const fn new(
         num_leaf_nodes_per_subtree: u32,
         num_joblets_per_leaf_node: u32,

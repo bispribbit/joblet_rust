@@ -5,8 +5,8 @@
 //! Port of `tests/sources/test_joblet_tree_starved_removal.cpp`.
 //!
 //! With [`TreeSettings::STARVED_REMOVAL_PERIOD`], one removal in so many serves a lower priority that waits. It never
-//! passes over priority 0, takes turns between the priorities that wait, reaches the spill lists, and every context
-//! can turn it off.
+//! passes over priority 0, takes turns between the priorities that wait, reaches the spill lists, and every context can
+//! turn it off. It also has to be safe while other threads work on the tree.
 //!
 //! Not ported: that a period survives a repeated `initialize` of its context, because a context is bound once, and the
 //! static assertion that `set_starved_removal_period` does not exist without the setting, because here it exists and
@@ -155,6 +155,8 @@ fn assert_served(
     assert_eq!(served.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
 }
 
+/// A stream of high priority work never ends, and four low joblets wait behind it. The strict order would never serve
+/// them; a starved removal serves one at the end of each period.
 fn serves_a_waiting_priority_once_a_period<S: TestSettings>() {
     const NUM_LOW: u32 = 4;
 
@@ -187,7 +189,7 @@ fn serves_every_waiting_joblet_in_turn<S: TestSettings>() {
     work.add(&tree, &mut context, 0..work.len());
 
     // Every joblet goes back, so all the low ones wait all the time. The starved removals have a cursor of their own,
-    // without which they would serve the same lane again and again.
+    // so that each lap serves every low joblet. Without it they would serve the same lane again and again.
     let mut num_served = [0; NUM_LOW as usize];
 
     for call in 1..=NUM_LAPS * NUM_LOW * PERIOD {
@@ -204,6 +206,7 @@ fn serves_every_waiting_joblet_in_turn<S: TestSettings>() {
 
     assert_eq!(num_served.iter().sum::<u32>(), NUM_LAPS * NUM_LOW);
 
+    // Every low joblet has to run.
     if S::FREE_ENTRY_RELEASE_CACHE {
         // A joblet that goes back gets its old entry, so that every lap serves it once.
         assert_eq!(num_served, [NUM_LAPS; NUM_LOW as usize]);
@@ -258,6 +261,7 @@ fn rotates_between_the_waiting_priorities<S: TestSettings>() {
     let mut context = TestContext::new(&tree);
     context.set_starved_removal_period(PERIOD);
 
+    // Normal and low work wait behind the stream, and the starved removals take turns between the two.
     work.add(&tree, &mut context, 0..work.len());
 
     let num_calls = 4 * NUM_WAITING * PERIOD;
@@ -305,6 +309,7 @@ fn takes_spilled_joblets_of_the_served_priority_oldest_first<S: TestSettings>() 
     check_spilled_joblets_come_oldest_first::<S>(Tree::try_remove);
 }
 
+/// The starved removals scan the root as a steal does, and so reach the low work of the other subtree.
 fn takes_waiting_work_from_another_subtree<S: TestSettings>() {
     const NUM_LOW: u32 = 4;
 
@@ -401,6 +406,8 @@ fn rotates_at_other_counts_of_priorities<S: TestSettings>() {
     check_rotation_at_count::<MAX_PRIORITIES, S>();
 }
 
+/// Workers remove joblets and add them back at random priorities, while the tree is over its capacity.
+///
 /// Starved removals race ordinary ones, steals and the hand over of entries to spilled joblets, in a full tree.
 fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
     const NUM_WORKERS: u32 = 3;
@@ -501,12 +508,14 @@ fn under_a_priority_mask_serves_only_the_priorities_of_the_mask<S: TestSettings>
     work.add(&tree, &mut context, 0..FIRST_LOW);
     work.add(&tree, &mut other_context, FIRST_LOW..work.len());
 
-    // The starved removals skip the normal work, and the realtime work outside the mask does not hold them back.
+    // The starved removals take the low work of subtree 1 and skip the normal work, and the realtime work outside the
+    // mask does not hold them back.
     let served = run_stream(&tree, &mut context, &work, 10 * TEST_PERIOD, |context| {
         tree.try_remove_masked(context, HIGH_AND_LOW_MASK, TestTree::<S>::ALL_SUBTREES_MASK)
     });
     assert_served(&served, &work, TEST_PERIOD, [LOW; NUM_WAITING as usize]);
 
+    // What is left: the stream, and then the normal and realtime work that the mask left out.
     let num_high = core::iter::from_fn(|| {
         tree.try_remove_masked(&mut context, 1 << HIGH, TestTree::<S>::ALL_SUBTREES_MASK)
     })
@@ -561,13 +570,15 @@ fn under_a_steal_mask_serves_only_the_subtrees_of_the_mask<S: TestSettings>() {
     work.add(&tree, &mut outside_context, NUM_STREAM..FIRST_INSIDE);
     work.add(&tree, &mut inside_context, FIRST_INSIDE..work.len());
 
-    // Once subtree 2 has no low work left, the starved removals fall back to the stream.
+    // The starved removals take the low work of subtree 2, and never the one of subtree 1. Once subtree 2 has none
+    // left, they fall back to the stream.
     let served = run_stream(&tree, &mut context, &work, 10 * TEST_PERIOD, |context| {
         tree.try_remove_masked(context, TestTree::<S>::ALL_PRIORITIES_MASK, STEAL_MASK)
     });
     assert_served(&served, &work, TEST_PERIOD, [LOW; NUM_WAITING as usize]);
     assert!(served.iter().all(|&(_, index)| index >= FIRST_INSIDE));
 
+    // What is left: the stream, and the low work of subtree 1.
     assert_eq!(
         drain_and_count(&tree, &mut context),
         NUM_STREAM + NUM_WAITING

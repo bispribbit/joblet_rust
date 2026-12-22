@@ -7,16 +7,16 @@ use std::sync::OnceLock;
 /// The processor features that decide between the builds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuFeatures {
-    /// The LSE atomics of `AArch64`.
+    /// The LSE atomics of `AArch64`, from `ARMv8.1`.
     pub arm_lse: bool,
-    /// The `RCpc` loads of `AArch64`.
+    /// The `RCpc` acquire loads of `AArch64`, an option from `ARMv8.2` and part of `ARMv8.3`.
     pub arm_rcpc: bool,
     /// The instructions of x86-64-v3 that the tree uses: AVX2, BMI1, BMI2, LZCNT and POPCNT.
     pub x86_64_v3: bool,
 }
 
 impl CpuFeatures {
-    /// Reads the features of this processor.
+    /// Reads the features of this processor. AVX2 only counts if the operating system saves the wide registers too.
     pub fn detect() -> Self {
         Self {
             #[cfg(target_arch = "aarch64")]
@@ -41,10 +41,10 @@ impl CpuFeatures {
     }
 }
 
-/// The instructions that a tree is compiled for.
+/// The instructions that a tree is compiled for. Both topologies of a build use the same ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Build {
-    /// What the program is compiled for.
+    /// What the program is compiled for, so it runs on every processor that runs the program.
     Portable,
     /// A higher level, see the table of the [crate]. The same code as [`Build::Portable`] on another architecture.
     Fast,
@@ -67,7 +67,7 @@ impl Build {
         }
     }
 
-    /// Returns the features without which this build does not run.
+    /// Returns the features without which this build does not run: it would stop at an illegal instruction.
     pub const fn required_features(self) -> CpuFeatures {
         let is_fast = matches!(self, Self::Fast);
 

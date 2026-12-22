@@ -67,7 +67,7 @@ const MAX_DOMAINS: u32 = 64;
 const DOMAIN_MAP_SHIFT: u32 = 6;
 const DOMAIN_LOCAL_MASK: u32 = (1 << DOMAIN_MAP_SHIFT) - 1;
 
-/// Boosts never raise into priority 0, so priority 1 is never raised.
+/// Boosts never raise into priority 0, so priority 1 is never raised, and trees of fewer than 3 priorities have none.
 pub const FIRST_BOOSTED_PRIORITY: u32 = 2;
 
 /// A concurrent, strict-priority work tree with priorities `0..N`, 0 the most important.
@@ -77,6 +77,12 @@ pub const FIRST_BOOSTED_PRIORITY: u32 = 2;
 /// joblets that are left over into lists. Removals are best effort: a miss does not prove that the tree is empty
 /// while other threads work on it.
 ///
+/// Each context has a home subtree. Its thread adds to that one and drains it first, and steals from the others when it
+/// is empty.
+///
+/// The number of priorities and the settings are part of the type, so that contexts match their tree at compile time.
+/// See [`Priority`](crate::Priority) for optional names of four priorities, and [`TreeSettings`] for the options.
+///
 /// Priority order is strict by default, so steady work at a high priority starves the lower ones. Call
 /// [`boost_n`](Self::boost_n) from a heartbeat thread, or set
 /// [`STARVED_REMOVAL_PERIOD`](TreeSettings::STARVED_REMOVAL_PERIOD), to bound that wait.
@@ -84,8 +90,10 @@ pub const FIRST_BOOSTED_PRIORITY: u32 = 2;
 /// The tree does not own its joblets: remove them all before it is dropped. Debug builds check that.
 #[repr(C)]
 pub struct Tree<const N: usize, S: TreeSettings = DefaultSettings> {
+    /// The masks above the subtrees, or the only subtree itself.
     root: Root<N, S>,
     nodes: CacheLine<Nodes<N>>,
+    /// Hands out the home subtrees to the contexts, round robin.
     num_registered_threads: CacheLine<AtomicU32>,
     _settings: PhantomData<fn() -> S>,
 }
@@ -100,13 +108,16 @@ struct Nodes<const N: usize> {
     num_subtrees: u32,
     num_leaves: u32,
     num_entries: u32,
-    /// The allocated payload belongs to the tree.
+    /// The allocated payload belongs to the tree, which frees it when it is dropped. False for [`Tree::new_in`].
     owns_payload: bool,
 
     // The rest is only used with several domains.
     num_domains: u32,
+    /// One `ParentMasks` per domain, `DOMAIN_STRIDE_SHIFT` apart.
     domains: *mut u8,
+    /// The domain (high bits) and the index in that domain (low 6 bits) of each subtree.
     subtree_domain_map: *mut u16,
+    /// The index of the first subtree of each domain.
     domain_first_subtree: *mut u16,
 }
 
@@ -123,9 +134,11 @@ unsafe impl<const N: usize, S: TreeSettings> Sync for Tree<N, S> {}
 /// The byte offsets of the arrays of a payload, and its size. Every array starts on its own line.
 #[derive(Clone, Copy)]
 struct PayloadLayout {
+    /// The domains come before this one, at the start of the payload.
     subtrees: usize,
     leaves: usize,
     entries: usize,
+    /// The domain of each subtree, and right behind it the first subtree of each domain.
     domain_map: usize,
     size: usize,
 }
@@ -188,7 +201,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     /// The steal mask that allows every subtree, or every domain of a tree of several.
     pub const ALL_SUBTREES_MASK: u64 = u64::MAX;
 
-    /// The most subtrees that a tree with this topology can have. More threads than that share subtrees.
+    /// The most subtrees that a tree with this topology can have: 1, 64 or 4096. More threads than that share subtrees.
     pub const MAX_SUBTREES: u32 = S::Topology::KIND.max_subtrees();
 
     /// The joblets that a subtree holds before it borrows entries, evicts, or spills.
@@ -196,7 +209,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         S::NUM_LEAF_NODES_PER_SUBTREE * S::NUM_JOBLETS_PER_LEAF_NODE;
 
     /// The free entries that a context takes when its cache runs out: a small run, so that a refill does not mark the
-    /// leaf as full right away.
+    /// leaf as full right away. Removals from that leaf can grow the cache up to a whole leaf.
     pub const NUM_CACHED_FREE_ENTRIES: u32 = 8;
 
     /// The alignment of the buffer that [`new_in`](Self::new_in) needs.
@@ -205,6 +218,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     const IS_SINGLE_SUBTREE: bool = matches!(S::Topology::KIND, TopologyKind::SingleSubtree);
     const IS_MULTI_DOMAIN: bool = matches!(S::Topology::KIND, TopologyKind::MultiDomain);
 
+    // One bit per leaf of a subtree, and one bit per entry of a leaf.
     const ALL_LEAVES_MASK: u64 = low_bits_mask(S::NUM_LEAF_NODES_PER_SUBTREE);
     const ALL_JOBLETS_MASK: u64 = low_bits_mask(S::NUM_JOBLETS_PER_LEAF_NODE);
 
@@ -249,6 +263,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     };
 
+    /// Lays out the arrays of a payload, each padded to a line. The subtree of a tree of one is in the tree object, so
+    /// its array is empty, and only a tree of several domains has the arrays for these.
     const fn payload_layout(num_domains: u32, num_subtrees: u32) -> PayloadLayout {
         let num_subtrees = num_subtrees as usize;
         let num_leaves = num_subtrees * S::NUM_LEAF_NODES_PER_SUBTREE as usize;
@@ -469,6 +485,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 }
             }
 
+            // Every entry and every leaf is free.
             for leaf_index in 0..num_leaves as usize {
                 nodes
                     .leaves
@@ -500,6 +517,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                         .write(((domain_index << DOMAIN_MAP_SHIFT) | local_index) as u16);
                 }
 
+                // One free bit per subtree that this domain has.
                 Self::domain_at(nodes.domains, domain_index)
                     .write(ParentMasks::new(low_bits_mask(domain_size)));
 
@@ -513,6 +531,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             num_subtrees
         };
 
+        // The root gets one free bit per child that it has, so that the scans of the borrows stay in bounds.
         Self {
             root: RootStorage::with_free(low_bits_mask(num_children), Self::ALL_LEAVES_MASK),
             nodes: CacheLine(nodes),
@@ -521,6 +540,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
+    /// Returns the address of a domain, with a shift because the stride is a power of 2.
     #[inline(always)]
     const fn domain_at(domains: *mut u8, domain_index: u32) -> *mut ParentMasks<N> {
         domains
@@ -551,6 +571,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.root.masks()
     }
 
+    /// Returns a subtree. In a tree of one, it is at a fixed offset, which saves the load of a pointer.
     #[inline(always)]
     fn subtree(&self, subtree_index: u32) -> &Subtree<N> {
         joblet_assert!(
@@ -614,7 +635,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         unsafe { &*Self::domain_at(self.nodes.domains, domain_index) }
     }
 
-    /// Returns the entry of a subtree in the domain map.
+    /// Returns the entry of a subtree in the domain map. The path of a removal from the home subtree does not need it.
     #[inline(always)]
     fn domain_map_of(&self, subtree_index: u32) -> u32 {
         joblet_assert!(
@@ -626,16 +647,19 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         unsafe { u32::from(*self.nodes.subtree_domain_map.add(subtree_index as usize)) }
     }
 
+    /// Returns the domain of a subtree.
     #[inline(always)]
     fn domain_of(&self, subtree_index: u32) -> u32 {
         self.domain_map_of(subtree_index) >> DOMAIN_MAP_SHIFT
     }
 
+    /// Returns the place of a subtree in its domain.
     #[inline(always)]
     fn local_of(&self, subtree_index: u32) -> u32 {
         self.domain_map_of(subtree_index) & DOMAIN_LOCAL_MASK
     }
 
+    /// Returns the index of the first subtree of a domain.
     #[inline(always)]
     fn first_subtree_of(&self, domain_index: u32) -> u32 {
         joblet_assert!(
@@ -664,7 +688,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             stats.num_free_entries += leaf.free_joblets.load(Relaxed).count_ones();
         }
 
-        // Count the spilled joblets from the counters: only the holder of the claim may walk the lists.
+        // Count the spilled joblets from the counters: only the holder of the claim may walk the lists, because another
+        // thread can pop a joblet and destroy it at any time.
         for subtree_index in 0..self.nodes.num_subtrees {
             let subtree = self.subtree(subtree_index);
 
@@ -702,7 +727,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         stats
     }
 
-    /// Resets the counts of [`cascade_stats`](Self::cascade_stats).
+    /// Resets the counts of [`cascade_stats`](Self::cascade_stats). Call it while no thread uses the tree, too.
     #[cfg(feature = "cascade_stats")]
     pub fn reset_cascade_stats(&self) {
         for subtree_index in 0..self.nodes.num_subtrees {
@@ -717,7 +742,9 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
     /// Panics if the tree still holds joblets, or if a leaked context still holds entries.
     ///
-    /// Parent masks may hold stale bits, so this looks at the leaves and at the spill counts.
+    /// Parent masks may hold stale bits, so this looks at the leaves and at the spill counts: a deferred clear leaves
+    /// the parent bits of an empty leaf set, and a drain may leave the bits of the spilled masks. A bit of a leaf is
+    /// only set while a joblet has its entry.
     fn assert_drained(&self) {
         let stats = self.stats();
 
@@ -763,8 +790,9 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 impl<const N: usize, S: TreeSettings<Topology = MultiDomain>> Tree<N, S> {
     /// Creates a tree with one domain per element of `domain_sizes`, with that many subtrees each.
     ///
-    /// The subtrees of a domain have consecutive indices. Returns `None` when there are no domains or more than 64,
-    /// when the size of one is not in `1..=64`, and when the allocation fails.
+    /// The subtrees of a domain have consecutive indices, so that you can map the domains to core complexes, NUMA nodes
+    /// or core clusters. Returns `None` when there are no domains or more than 64, when the size of one is not in
+    /// `1..=64`, and when the allocation fails.
     #[cfg(feature = "alloc")]
     pub fn with_domains(domain_sizes: &[u32]) -> Option<Self> {
         Self::allocate(
@@ -951,7 +979,8 @@ impl<const N: usize, S: TreeSettings> core::fmt::Debug for TreeInPlace<'_, N, S>
 
 /// Sets bits of a leaf mask that the caller owns, and returns the previous mask.
 ///
-/// The bits are clear, so an addition sets them. Never use this on a parent mask.
+/// The bits are clear, so an addition sets them, without a carry. On x86-64 that is one `lock xadd`, while a `fetch_or`
+/// whose result is used is a loop around `lock cmpxchg`. Never use this on a parent mask: its bits have no owner.
 #[inline(always)]
 fn fetch_set_owned_bits(mask: &AtomicU64, owned_bits: u64) -> u64 {
     let old_mask = mask.fetch_add(owned_bits, crate::sync::Release);

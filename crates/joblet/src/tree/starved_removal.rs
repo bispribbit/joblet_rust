@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT (see LICENSE)
 
 //! Removals that serve a lower priority now and then, see [`TreeSettings::STARVED_REMOVAL_PERIOD`].
+//!
+//! See `starved_removal.md` in `docs/details` of the C++ library.
 
 #![expect(
     clippy::indexing_slicing,
@@ -19,6 +21,10 @@ use crate::sync::{Acquire, Relaxed, unlikely};
 use crate::thread_context::{ThreadContext, countdown_from};
 
 impl<const N: usize, S: TreeSettings> Tree<N, S> {
+    /// Serves a priority that waits behind more important work, or removes like any other call when there is none or
+    /// when it misses.
+    ///
+    /// Out of line, so that [`Self::try_remove`] jumps here and has no stack frame.
     #[inline(never)]
     pub(super) fn try_remove_starved(&self, context: &mut ThreadContext<'_, N, S>) -> *mut Joblet {
         let priority = self.choose_starved_priority(
@@ -39,7 +45,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.try_remove_from_subtree(context, Self::subtree_index_of_context(context))
     }
 
-    /// The same for a masked removal, within its masks.
+    /// The same for a masked removal, within its masks. Falls back to an ordinary masked removal.
     #[inline(never)]
     pub(super) fn try_remove_starved_masked(
         &self,
@@ -85,13 +91,16 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     ) -> Option<u32> {
         let state = &mut context.starved_removal;
 
+        // A period of 0 turns these removals off. The countdown then starts at its maximum again, in case it ever ran
+        // down.
         state.countdown = countdown_from(state.period);
 
         if unlikely(state.period == 0) {
             return None;
         }
 
-        // Relaxed: these are hints, and the removal looks again.
+        // Collect the priorities with resident or spilled work within the masks. Relaxed: these are hints, and the
+        // removal looks again.
         let mut pending_priorities = 0;
 
         unroll_priorities!(N, 0, |PRIORITY| {
@@ -108,10 +117,12 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
         pending_priorities &= priority_mask;
 
+        // Never go past priority 0.
         if pending_priorities & 1 != 0 || pending_priorities == 0 {
             return None;
         }
 
+        // Only the priorities below the most important one with work are waiting.
         let most_important_bit = pending_priorities.isolate_lowest_one();
         let waiting_priorities = pending_priorities ^ most_important_bit;
 
@@ -119,6 +130,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return None;
         }
 
+        // Take turns: the next one from `next_priority` on, or else the most important one that waits.
         let waiting_from_next = waiting_priorities & !((1 << state.next_priority) - 1);
         let served_priority = (if waiting_from_next != 0 {
             waiting_from_next
@@ -132,7 +144,10 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         Some(served_priority)
     }
 
-    /// Takes a joblet of a priority from the spill lists and from the resident entries, which go first in turn.
+    /// Takes a joblet of a priority from the spill lists and from the resident entries, which go first in turn. The
+    /// other ones are the fallback.
+    ///
+    /// `is_one_priority` is a constant in each caller.
     #[inline(always)]
     fn serve_starved_priority(
         &self,
@@ -163,6 +178,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.try_remove_starved_spilled(context, priority, subtree_mask)
     }
 
+    /// The spilled half: takes the oldest spilled joblet of a priority from a subtree that `subtree_mask` allows, or
+    /// from our own.
     #[inline]
     fn try_remove_starved_spilled(
         &self,
@@ -187,8 +204,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.try_remove_spilled_joblet_at_priority(subtree_index, priority, subtree_mask)
     }
 
-    /// Scans the resident entries of a priority, and of the ones below unless `is_one_priority`, with the bias of
-    /// that priority in place of the ordinary one.
+    /// The resident half: scans the entries of a priority, and of the ones below unless `is_one_priority`, with the
+    /// bias of that priority in place of the ordinary one.
     #[inline]
     fn try_remove_starved_resident(
         &self,
@@ -197,6 +214,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         subtree_mask: u64,
         is_one_priority: bool,
     ) -> *mut Joblet {
+        // With several domains, our own subtree is behind the bit of our own domain, so that one counts too.
         let root_mask = if Self::IS_SINGLE_SUBTREE {
             self.subtree(0).pending_work(priority).load(Acquire)
         } else if Self::IS_MULTI_DOMAIN {
@@ -210,6 +228,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return ptr::null_mut();
         }
 
+        // The drain advances the bias of this priority, and leaves the ordinary one as it is.
         Self::swap_starved_bias(context, priority);
 
         let joblet = if Self::IS_SINGLE_SUBTREE {
@@ -254,6 +273,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         );
     }
 
+    /// The resident half in a tree of several domains.
     #[inline]
     fn try_remove_starved_from_domains(
         &self,

@@ -18,7 +18,11 @@ fn invalid_context_trap() -> ! {
 }
 
 /// The state of a worker thread: see [`joblet::ThreadContext`]. Every worker needs its own.
+///
+/// It owns a context whose type matches the build and the topology of its tree. Dropping it returns the free entries
+/// that it holds.
 pub struct ThreadContext<'tree> {
+    /// Made by the table of `tree`.
     context: Erased,
     tree: &'tree Tree,
 }
@@ -55,7 +59,8 @@ impl<'tree> ThreadContext<'tree> {
         unsafe { (self.tree.table.subtree_index)(self.context) }
     }
 
-    /// Returns the free entries that this context holds to the tree. Call it before the thread parks.
+    /// Returns the free entries that this context holds to the tree. Call it before the thread parks, and before
+    /// [`Tree::stats`].
     pub fn flush(&mut self) {
         // SAFETY: the context is of this table, and nothing else uses it.
         unsafe { (self.tree.table.flush)(self.context) };
@@ -96,7 +101,10 @@ impl fmt::Debug for ThreadContext<'_> {
 }
 
 /// The state of a heartbeat thread that raises waiting joblets: see [`joblet::BoostContext`].
+///
+/// It owns a context whose type matches the build and the topology of its tree. Every heartbeat thread needs its own.
 pub struct BoostContext<'tree> {
+    /// Made by the table of `tree`.
     context: Erased,
     tree: &'tree Tree,
 }

@@ -9,6 +9,8 @@
 //!  * "assert checks catch boost context generation mismatch at reused tree address": a context borrows its tree, so it
 //!    cannot outlive it.
 //!  * The unbound context and the second `initialize` of the remaining test. A boost with the context of another tree
+//!
+//! What a boost does to the contents of a tree is tested in `boost.rs`.
 //!    returns 0 in C++, and panics here.
 
 #![expect(
@@ -47,6 +49,7 @@ fn refuses_a_boost_context_of_another_tree<S: TestSettings>() {
     let mut boost_context = BoostContext::<NUM_PRIORITIES, S>::new(&tree);
     let mut other_boost_context = BoostContext::<NUM_PRIORITIES, S>::new(&other_tree);
 
+    // A boost context of another tree must fail the check of the tree, and leave the joblets alone.
     assert!(panics(|| {
         tree.boost_n(&mut other_boost_context, 8);
     }));

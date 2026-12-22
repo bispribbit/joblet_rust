@@ -21,6 +21,8 @@ use joblet::{Joblet, Priority, ThreadContext, Tree};
 const NUM_BATCHES: usize = 256;
 const NUM_PARTICLES_PER_BATCH: u32 = 1024;
 
+/// A batch with one joblet per phase. They can be anywhere: `offset_of!` finds them in any layout, so there is no need
+/// for `repr(C)`.
 #[derive(Default)]
 struct ParticleBatch {
     num_simulated: u32,
@@ -86,9 +88,11 @@ fn main() {
         num_run
     };
 
+    // Phase 1: only the simulate handles go into the tree.
     let num_simulate_jobs = run_phase(Handle::Simulate, |batch| {
         batch.num_simulated += NUM_PARTICLES_PER_BATCH;
     });
+    // Phase 2: the same batches again, through their upload handles.
     let num_upload_jobs = run_phase(Handle::Upload, |batch| {
         batch.is_uploaded = batch.num_simulated == NUM_PARTICLES_PER_BATCH;
     });

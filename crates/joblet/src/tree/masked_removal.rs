@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT (see LICENSE)
 
 //! Removals that are limited to some priorities, and to steals from some subtrees.
+//!
+//! See `masked_removal.md` and `miss_and_parking_guarantee.md` in `docs/details` of the C++ library.
 
 use core::ptr;
 
@@ -46,9 +48,12 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     /// mask is taken after all rather than less important work inside it. When there is only work outside the steal
     /// mask, the call misses. A steal mask of 0 drains the home subtree.
     ///
-    /// Every priority that is added must be in the mask of some worker. A call may miss once on a trace of work that
-    /// is gone: see [`try_remove_final`](Self::try_remove_final) before a worker parks. Use a context of its own for a
+    /// Every priority that is added must be in the mask of some worker. A call may miss once on a trace of work that is
+    /// gone: see [`try_remove_final`](Self::try_remove_final) before a worker parks. Use a context of its own for a
     /// priority that is only polled now and then, because all priorities share the bias of a context.
+    ///
+    /// The call counts towards [`STARVED_REMOVAL_PERIOD`](TreeSettings::STARVED_REMOVAL_PERIOD), and then serves a
+    /// priority of the mask. Work at priority 0 only prevents that when the mask has priority 0.
     ///
     /// # Panics
     /// If the context is bound to another tree.
@@ -63,6 +68,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return S::Handle::from_raw(invalid_context_trap());
         }
 
+        // Serve a starved priority now and then, within both masks.
         if S::STARVED_REMOVAL_PERIOD != 0 {
             context.starved_removal.countdown -= 1;
 
@@ -99,12 +105,16 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         (0..max_attempts).find_map(|_| self.try_remove_masked(context, priority_mask, steal_mask))
     }
 
+    /// Packs the priority mask (low half) and the priority to resume at (high half) into one word, so that the
+    /// arguments of the slow walk fit in the registers of Win64.
     #[inline(always)]
     const fn pack_resume_priority(priority_mask: u32, priority: u32) -> u32 {
         (priority_mask & Self::ALL_PRIORITIES_MASK) | (priority << RESUME_PRIORITY_SHIFT)
     }
 
     /// Walks the priorities of the mask, and jumps to a cold path as soon as one has work.
+    ///
+    /// Unrolled, so that every priority has constant offsets and jumps of its own.
     #[inline(always)]
     pub(super) fn try_remove_masked_raw(
         &self,
@@ -117,6 +127,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
         unroll_priorities!(N, 0, |PRIORITY| {
             if priority_mask & (1 << PRIORITY) != 0 {
+                // Our own subtree first, whatever the steal mask is.
                 let subtree_mask = subtree.pending_work(PRIORITY).load(Acquire);
 
                 if unlikely(subtree_mask != 0) {
@@ -130,6 +141,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 }
 
                 if !Self::IS_SINGLE_SUBTREE {
+                    // Test the whole root mask before the steal mask, so that a miss pays for one check only.
                     let root_mask = self.root().pending_work(PRIORITY).load(Acquire);
 
                     if unlikely(root_mask != 0) {
@@ -153,6 +165,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                         return if root_mask & steal_mask_and_own != 0 {
                             self.try_remove_masked_slow(context, packed_mask, steal_mask)
                         } else {
+                            // There is only work outside the steal mask at this priority.
                             self.try_remove_masked_held(context, packed_mask, steal_mask)
                         };
                     }
@@ -160,6 +173,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             }
         });
 
+        // No resident work: go on with the spill lists if they may hold any.
         if unlikely(self.has_spilled_work()) {
             return if Self::IS_SINGLE_SUBTREE {
                 self.try_remove_masked_spilled(priority_mask & Self::ALL_PRIORITIES_MASK)
@@ -264,6 +278,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                         };
                     }
 
+                    // Note the most important priority with work outside the steal mask only.
                     if *outside_priority == N as u32 && root_mask & masks.outside != 0 {
                         *outside_priority = PRIORITY;
                     }
@@ -421,6 +436,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             remaining_priority_mask &= !((2 << next.priority) - 1);
         }
 
+        // Then the spill lists of the priorities in the mask, in our own subtree and in what the steal mask allows.
         if unlikely(self.has_spilled_work()) {
             // Our own subtree counts whatever the steal mask is.
             let spill_steal_mask = steal_mask | masks.own_bit;
@@ -440,6 +456,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                     continue;
                 }
 
+                // More important work outside the steal mask goes before less important spilled work too.
                 if unlikely(outside_priority < priority) {
                     let joblet = self.try_remove_masked_outside(context, outside_priority);
                     if !joblet.is_null() {
@@ -482,6 +499,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         let remaining_priority_mask =
             packed_priority_mask & Self::ALL_PRIORITIES_MASK & !((2 << held_priority) - 1);
 
+        // Bit 0 is never set here, because the held priority is 0 or more.
         unroll_priorities!(N, 1, |PRIORITY| {
             if remaining_priority_mask & (1 << PRIORITY) != 0 {
                 if unlikely(subtree.pending_work(PRIORITY).load(Acquire) != 0) {
@@ -527,7 +545,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.try_remove_from_children(context, priority, other_children, subtree_index)
     }
 
-    /// The spill lists of a tree of one subtree.
+    /// The spill lists of a tree of one subtree. Out of line, so that the walk has no stack frame.
     #[inline(never)]
     fn try_remove_masked_spilled(&self, mut priority_mask: u32) -> *mut Joblet {
         while priority_mask != 0 {

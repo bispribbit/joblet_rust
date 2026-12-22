@@ -6,7 +6,8 @@
 //!
 //! With [`JobletPtr`] as the handle of a tree, every joblet has a tag of three bits from the add to the removal. Here it
 //! says what the type of the job is, so a job is its joblet and its data, without a function pointer or a trait object.
-//! The tag takes no memory. More jobs than the tree has entries show that it also survives the spill lists. Read
+//! The tag takes no memory: it rides in the low bits of the pointer in an entry, and in the state word of a joblet on a
+//! spill list. More jobs than the tree has entries show that it survives the spill lists. Read
 //! `function_pointer_dispatch` and `tree_settings` first.
 
 #![expect(
@@ -24,6 +25,7 @@ const NUM_PRIORITIES: usize = 4;
 const NUM_JOBS_PER_KIND: u32 = 2000;
 const NUM_JOBS: u32 = 3 * NUM_JOBS_PER_KIND;
 
+// Adds take a `JobletPtr` with this setting, and removals return one, instead of a pointer to the joblet.
 tree_settings! {
     struct TaggedSettings {
         type Handle = JobletPtr;
@@ -32,7 +34,7 @@ tree_settings! {
 
 type TaggedTree = Tree<NUM_PRIORITIES, TaggedSettings>;
 
-/// The type of a job, as a tag.
+/// The type of a job, as a tag. Three bits are enough for eight of them.
 #[derive(Clone, Copy)]
 enum Kind {
     Integrate,
@@ -131,6 +133,7 @@ fn main() {
         .zip(&mut count_jobs);
 
     for (index, ((integrate_job, mix_job), count_job)) in (0..).zip(jobs) {
+        // Each joblet goes in together with its tag. There is no default tag, so the compiler finds an add without one.
         let tagged_jobs = [
             JobletPtr::new(NonNull::from(integrate_job).cast(), Kind::Integrate as u32),
             JobletPtr::new(NonNull::from(mix_job).cast(), Kind::Mix as u32),
@@ -144,6 +147,7 @@ fn main() {
         }
     }
 
+    // Before the removals, which empty the spill lists.
     let num_spilled = tree.stats().num_spilled_joblets;
     let mut num_run = 0;
 

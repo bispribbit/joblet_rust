@@ -24,7 +24,9 @@ use core::ptr::NonNull;
 
 use joblet::{Joblet, Priority, ThreadContext, Tree};
 
-// A made-up machine: 4 cores of 2 threads, and 2 cores per cluster. A real program asks the operating system.
+// A made-up machine with pinned threads: 4 cores of 2 threads, and 2 cores per cluster, which share an L3 cache. A real
+// program asks the operating system, for example with `GetLogicalProcessorInformationEx` on Windows. Where threads
+// cannot be pinned, as on Apple Silicon, use the plain `try_remove`.
 const NUM_WORKERS: u32 = 8;
 const NUM_THREADS_PER_CORE: u32 = 2;
 const NUM_CORES_PER_CLUSTER: u32 = 2;
@@ -49,6 +51,8 @@ const fn cluster_of(worker: u32) -> u32 {
 }
 
 /// Returns the steal mask of every tier of a worker: bit N is subtree N, which is the one of worker N.
+///
+/// The bit of the worker itself is not needed: a removal looks in the own subtree whatever the mask is.
 fn steal_masks_of(worker: u32) -> [u64; NUM_TIERS] {
     let mask_of = |is_near: fn(u32, u32) -> bool| {
         (0..NUM_WORKERS)
@@ -104,6 +108,9 @@ impl JobTree {
 }
 
 /// Which tier a worker steals from. A hit goes back to the first one, and a wait moves on to the next one.
+///
+/// A narrow mask can make a worker miss, but it never hides more important work: rather than less important work inside
+/// the mask, a removal takes what is outside.
 struct StealPolicy {
     masks: [u64; NUM_TIERS],
     tier: usize,
@@ -210,6 +217,7 @@ fn main() {
     tree.add(&mut contexts, 3, Priority::Low);
     tree.add(&mut contexts, 5, Priority::Low);
 
+    // The own job comes first, whatever the others hold.
     let job = policy.wait_for_job(&tree, &mut contexts[0], &mut now_ns, 0);
     check(now_ns, job, 0, Priority::Low);
 
@@ -217,6 +225,7 @@ fn main() {
     now_ns += STEP_NS;
     let wait_start_ns = now_ns;
 
+    // Nothing in the own subtree, nor in the one of the other thread of the core: one wait, and the cluster is next.
     let job = policy.wait_for_job(&tree, &mut contexts[0], &mut now_ns, 2000);
     check(now_ns, job, 3, Priority::Low);
     assert!(
@@ -230,6 +239,7 @@ fn main() {
     now_ns += STEP_NS;
     let wait_start_ns = now_ns;
 
+    // The hit went back to the first tier, so it takes two waits to get to the other cluster.
     let job = policy.wait_for_job(&tree, &mut contexts[0], &mut now_ns, 2000);
     check(now_ns, job, 5, Priority::Low);
     assert!(

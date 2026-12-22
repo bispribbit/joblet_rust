@@ -40,8 +40,9 @@ variant_tests! {
 /// How often the tests with two threads run, for more schedules.
 const NUM_ITERATIONS: u32 = 100;
 
-/// A miss does not prove that the tree is empty while others work on it, so a worker only gives up after this many in
-/// a row. It does give up, so that a lost joblet fails the test instead of hanging it.
+/// A miss does not prove that the tree is empty: a removal can miss work that other threads race for. So a worker only
+/// gives up after this many misses in a row, and every success starts the count again. It does give up, so that a lost
+/// joblet fails the test instead of hanging it.
 const NUM_MISSES_BEFORE_GIVING_UP: u32 = 1024;
 
 fn assert_num_joblets_per_priority<S: TestSettings>(tree: &TestTree<S>, num_joblets: u32) {
@@ -183,7 +184,9 @@ fn one_thread_adds_while_another_removes<S: TestSettings>() {
     }
 }
 
+/// Runs one worker per core, with a subtree for each, to exercise the full width of the machine.
 fn saturates_every_core<S: TestSettings>() {
+    // The root mask is one word, which limits the number of subtrees.
     let num_threads = num_cores().min(TestTree::<S>::MAX_SUBTREES);
     let num_per_thread = TestTree::<S>::NUM_JOBLETS_PER_SUBTREE;
 
@@ -194,10 +197,12 @@ fn saturates_every_core<S: TestSettings>() {
 
         assert_eq!(tree.stats().num_subtrees, num_threads);
 
-        // Contexts bind round robin: made one after the other here, each gets a subtree of its own to fill.
+        // Contexts bind to a subtree when they are made, round robin, and not per thread. Made one after the other
+        // here, each gets a subtree of its own, which its worker can fill to the capacity without a spill.
         let mut contexts: Vec<_> = (0..num_threads).map(|_| TestContext::new(&tree)).collect();
 
-        // The threads only share the root masks.
+        // Every worker fills its own subtree. They share no leaves, so this phase puts the contention on the root
+        // masks.
         std::thread::scope(|scope| {
             for (thread_index, context) in (0..).zip(&mut contexts) {
                 let (tree, joblets) = (&tree, &joblets);
@@ -209,7 +214,8 @@ fn saturates_every_core<S: TestSettings>() {
 
         assert_eq!(tree.stats().num_total_joblets, joblets.len());
 
-        // Each thread drains its own subtree first, then steals from the others.
+        // The same contexts again, so that each thread drains its own subtree first. Then it steals from the others,
+        // and contends for the scan of the root.
         let tally = Tally::new(&joblets);
 
         std::thread::scope(|scope| {
@@ -218,7 +224,7 @@ fn saturates_every_core<S: TestSettings>() {
             }
         });
 
-        // Collect what the workers gave up on.
+        // Collect what the workers gave up on, rather than hang.
         while let Some(joblet) = tree.try_remove(&mut main_context) {
             tally.record(joblet);
         }
@@ -229,12 +235,17 @@ fn saturates_every_core<S: TestSettings>() {
 }
 
 fn oversubscribes_every_core<S: TestSettings>() {
-    // Half again as many threads as cores, so that the scheduler stops some in the middle of an operation.
+    // Half again as many threads as cores, so that the scheduler stops some in the middle of an operation: between the
+    // reservation of an entry and its release, or inside a CAS loop. For the races for the entries of one subtree, see
+    // `integrity_multi_threaded` in `allocation.rs`.
+    //
+    // Rounded up, so that a machine with one core still runs two threads.
     let num_subtrees = num_cores().min(TestTree::<S>::MAX_SUBTREES);
     let num_threads = num_subtrees + num_subtrees.div_ceil(2);
     assert!(num_threads > num_subtrees);
 
-    // Some subtrees get two threads. Half a subtree each, so that they do not spill even if every removal misses.
+    // The registrations wrap around, so some subtrees get two threads, which share the free masks and leaves. Half a
+    // subtree of joblets each, so that they do not spill even if every removal misses.
     let num_per_subtree = TestTree::<S>::NUM_JOBLETS_PER_SUBTREE;
     let num_per_thread = num_per_subtree / 2;
 
@@ -255,6 +266,7 @@ fn oversubscribes_every_core<S: TestSettings>() {
                 let joblet = joblets.get(first_index + index);
                 add(&tree, &mut context, joblet, index % NUM_PRIORITIES as u32);
 
+                // A removal may miss while others run. The drain below collects the rest.
                 if let Some(joblet) = tree.try_remove(&mut context) {
                     tally.record(joblet);
                 }
@@ -268,6 +280,7 @@ fn oversubscribes_every_core<S: TestSettings>() {
             }
         });
 
+        // The workers are gone, so a drain from one thread finds everything.
         while let Some(joblet) = tree.try_remove(&mut main_context) {
             tally.record(joblet);
         }
@@ -275,8 +288,11 @@ fn oversubscribes_every_core<S: TestSettings>() {
         tally.assert_complete();
         assert_eq!(tree.stats().num_total_joblets, 0);
 
-        // The tally does not see an entry that got lost or that two threads got: fill every subtree to find out.
-        // The contexts of these threads bind to one subtree each, in some order.
+        // The tally does not see an entry that got lost or that two threads got: fill every subtree to find out. The
+        // main context returns its cached entries for that.
+        //
+        // As many registrations in a row as there are subtrees visit each subtree once, whatever came before. So the
+        // contexts of these threads bind to one subtree each, in some order.
         main_context.flush();
 
         std::thread::scope(|scope| {
@@ -301,16 +317,24 @@ fn oversubscribes_every_core<S: TestSettings>() {
     }
 }
 
-/// Guards the clear of a work mask that races with another clear: a restore that only loads the root bit can leave the
-/// bit of a subtree set under a cleared root bit, which hides the work from the root scan.
+/// Guards the clear of a work mask that races with another clear, against breaking the rule that a clear bit may not
+/// lie.
 ///
-/// Such work stays in the tree after a drain from one context, when no other thread runs. It takes more threads than
-/// subtrees, and several priorities, so that a leaf runs out of one priority while it holds another.
+/// A restore that only loads the root bit races with the other clear: each thread writes one mask, and reads a stale
+/// value of the other. That can leave the bit of a subtree set under a cleared root bit, which hides the work from the
+/// root scan.
+///
+/// Such work stays in the tree after a drain from one context, when no other thread runs: nothing races with that
+/// drain, and it falls back to the root scan, so what it leaves cannot be reached from the root.
+///
+/// It takes more threads than subtrees, so that the scheduler stops some inside a shared subtree, and several
+/// priorities, so that a leaf runs out of one priority while it holds another.
 fn strands_no_work_under_oversubscription<S: TestSettings>() {
     const NUM_SUBTREES: u32 = 4;
     const NUM_ADDS_PER_THREAD: u32 = 8192;
-    // The C++ library measured these counts against the broken code: measure again before lowering the release one. A
-    // debug build takes more than ten seconds for all of them.
+    // The C++ library measured these counts against the broken code. They caught it in 12 of 12 runs, and half of the
+    // adds in 9 of 12: measure again before lowering the release one. A debug build takes more than ten seconds for all
+    // of them.
     const NUM_ITERATIONS: u32 = if cfg!(debug_assertions) { 10 } else { 50 };
 
     let num_threads = num_cores() * 2;
@@ -338,6 +362,7 @@ fn strands_no_work_under_oversubscription<S: TestSettings>() {
             }
         });
 
+        // No worker runs any more, so a joblet that this drain leaves is unreachable.
         while tree.try_remove(&mut main_context).is_some() {}
 
         let num_stranded = tree.stats().num_total_joblets;

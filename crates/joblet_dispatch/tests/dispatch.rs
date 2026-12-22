@@ -136,9 +136,11 @@ fn selection_matches_the_cpu_features() {
     assert_eq!(Build::Portable.name(), "portable");
     assert_eq!(Build::Fast.name(), "fast");
 
+    // The portable build has to run on every processor.
     assert!(Build::Portable.is_supported());
     assert!(cpu.has(Build::Portable.required_features()));
 
+    // The choice made on the first call is the one for the detected features.
     assert_eq!(Build::selected(), Build::select(cpu));
     assert!(Build::selected().is_supported());
     assert_eq!(
@@ -170,6 +172,7 @@ fn a_tree_has_the_selected_build() {
             Tree::with_build(Build::Portable, layout).unwrap().build(),
             Build::Portable
         );
+        // Both kinds of trees of a build need the same features.
         assert_eq!(
             Tree::with_build(Build::Fast, layout).is_some(),
             Build::Fast.is_supported()
@@ -181,10 +184,12 @@ fn a_tree_has_the_selected_build() {
 fn invalid_layouts_are_refused() {
     for build in supported_builds() {
         for layout in [
+            // No subtree, or more than the kind of tree has room for.
             Layout::SingleDomain(0),
             Layout::SingleDomain(65),
             Layout::MultiDomain(0),
             Layout::MultiDomain(4097),
+            // No domain, a domain with no subtree or with more than 64, and more than 64 domains.
             Layout::Domains(&[]),
             Layout::Domains(&[2, 0]),
             Layout::Domains(&[2, 65]),
@@ -289,6 +294,7 @@ fn batches_and_masked_removals() {
             None
         );
 
+        // The high priority is left.
         while let Some(joblet) = tree.try_remove(&mut context) {
             assert_eq!(run(joblet), Priority::High as u32);
         }
@@ -308,8 +314,10 @@ fn a_boost_raises_waiting_work() {
         add(tree, &mut context, &high_job);
         add(tree, &mut context, &low_job);
 
+        // Raises the low priority joblet to normal. The high priority one has nothing more important before it.
         assert_eq!(tree.boost_n(&mut boost_context, 4), 1);
 
+        // So a removal that only looks at the normal priority finds it.
         let normal_mask = 1 << Priority::Normal as u32;
         assert_eq!(
             tree.try_remove_masked(&mut context, normal_mask, u64::MAX),
@@ -334,12 +342,14 @@ fn a_tree_of_domains_keeps_its_layout_and_steals_across_domains() {
             add(&tree, &mut owner, job);
         }
 
-        // The steal mask has one bit per domain here.
+        // The steal mask has one bit per domain here: a thief that may only steal from domain 0 does not see the work
+        // in domain 1.
         assert_eq!(
             tree.try_remove_masked(&mut thief, ALL_PRIORITIES_MASK, 1 << 0),
             None
         );
 
+        // With domain 1 in its mask, the thief gets all of it, in the order of the priorities.
         let mut last_priority = 0;
         while let Some(joblet) = tree.try_remove_masked(&mut thief, ALL_PRIORITIES_MASK, 1 << 1) {
             let priority = run(joblet);
@@ -361,5 +371,6 @@ fn multithreaded_add_and_remove() {
 
 #[test]
 fn multithreaded_add_and_remove_across_domains() {
+    // Two domains of two subtrees, with one thread per subtree, so that threads also steal from the other domain.
     run_multithreaded_add_and_remove(Layout::Domains(&[2, 2]), 4);
 }

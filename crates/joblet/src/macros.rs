@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT (see LICENSE)
 
 /// Checks an invariant when [`HAS_ASSERT_CHECKS`](crate::HAS_ASSERT_CHECKS) is set, and costs nothing otherwise.
+///
+/// A failed check is fatal, so it panics: past it, nothing about the tree is certain any longer.
 macro_rules! joblet_assert {
     ($condition:expr, $message:literal) => {
         if $crate::HAS_ASSERT_CHECKS {

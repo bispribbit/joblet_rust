@@ -13,6 +13,10 @@
 //! | x86-64 | what the program is compiled for | x86-64-v3: AVX2, BMI1, BMI2, LZCNT and POPCNT |
 //! | `AArch64` | what the program is compiled for | LSE atomics and `RCpc` loads |
 //!
+//! The features are read once, on the first use, and select the fastest build that the processor supports. Each build
+//! has two topologies: one domain of up to 64 subtrees, and up to 64 domains of up to 64 subtrees each. The [`Layout`]
+//! of a tree selects one of them.
+//!
 //! Every call goes through a pointer. When you know the processor, compile the program for it and use [`joblet::Tree`]
 //! instead, which inlines the adds.
 //!

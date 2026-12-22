@@ -17,6 +17,9 @@
 //! * **Frames do not mix.** Priorities cannot wrap around, so jobs for the next frame wait in a list until it starts.
 //!
 //! A boost moves a job up by one priority, which can take it into another phase: do not use `boost_n` with this.
+//!
+//! The benchmarks of the C++ library measure this scheme: see "A frame in phases" in its
+//! `docs/benchmarks/priorities.md`.
 
 #![expect(
     unsafe_code,
@@ -36,6 +39,7 @@ use joblet::{Joblet, MAX_PRIORITIES, ThreadContext, Tree};
 
 const NUM_PHASES: u32 = 3;
 
+/// The priorities before it are for work that is more important than any phase.
 const FIRST_PHASE_PRIORITY: u32 = 2;
 const RENDER_PRIORITY: u32 = FIRST_PHASE_PRIORITY + NUM_PHASES * 2;
 const LOW_PRIORITY: u32 = RENDER_PRIORITY + 1;
@@ -61,7 +65,7 @@ const fn phase_priority(phase: u32, tier: Tier) -> u32 {
 
 /// Returns the priorities without the ones of the phases that are over, so that removals do not look at them.
 ///
-/// The phases to come stay in: workers look ahead, and no follow-up job is ever out of reach.
+/// The phases to come stay in: workers look ahead, and no follow-up job that was added early is ever out of reach.
 const fn live_priority_mask(phase: u32) -> u32 {
     let below_first_phase = (1 << FIRST_PHASE_PRIORITY) - 1;
     let below_live_phase = (1 << phase_priority(phase, Tier::High)) - 1;
@@ -97,6 +101,7 @@ const _: () = {
 };
 
 // Phases have ids that count up over all frames, so the one after post-physics is the pre-physics of the next frame.
+// `Scheduler::add_phase_job` compares them, so that no job goes into a phase that is over.
 
 const fn phase_id(frame: u32, phase: u32) -> u32 {
     frame * NUM_PHASES + phase
@@ -132,7 +137,8 @@ enum JobKind {
     Render,
 }
 
-/// A unit of work, with its joblet first so that a pointer to one is a pointer to the other.
+/// A unit of work, with its joblet first so that a pointer to one is a pointer to the other. The alignment keeps two
+/// jobs off the same cache line, because different threads write to them.
 ///
 /// Threads share jobs by reference, so what changes is atomic. Relaxed is enough for that: the add and the removal
 /// of a job already order everything before the one ahead of everything after the other.
@@ -331,7 +337,8 @@ impl<'a> Scheduler<'a> {
         let phase_id = phase_id.max(current_phase_id);
         job.phase_id.store(phase_id, Ordering::Relaxed);
 
-        // In the tree, it would come before the rest of this frame.
+        // In the tree, the pre-physics of the next frame would come before the post-physics of this one. This way,
+        // every job of a frame runs before the next frame starts.
         if frame_of(phase_id) != frame_of(current_phase_id) {
             self.next_frame_jobs.lock().unwrap().push(job_index);
             return;
@@ -353,6 +360,7 @@ impl<'a> Scheduler<'a> {
         }
     }
 
+    /// Adds a render job, with the context that only render jobs use.
     fn add_render_job(&self, worker: &mut Worker<'_>, job_index: usize) {
         self.num_render_jobs_in_tree
             .0
@@ -368,9 +376,11 @@ impl<'a> Scheduler<'a> {
         }
     }
 
+    /// Removes a job: a render job first when it is time for one, and otherwise the most important one that is left.
     fn try_remove(&self, worker: &mut Worker<'_>) -> Option<NonNull<Joblet>> {
         worker.num_removals += 1;
 
+        // The share of the rendering, so that it also gets ahead while the phases have a lot to do.
         if worker.num_removals.is_multiple_of(RENDER_SHARE_PERIOD) {
             let joblet = self.tree.try_remove_masked(
                 &mut worker.render_context,
@@ -447,6 +457,7 @@ struct RenderBacklog {
 }
 
 impl RenderBacklog {
+    /// Adds render jobs until the tree holds `RENDER_BUDGET` of them, or none are left.
     fn top_up(&mut self, scheduler: &Scheduler<'_>, worker: &mut Worker<'_>) {
         while scheduler.num_render_jobs_in_tree.0.load(Ordering::Relaxed) < RENDER_BUDGET
             && let Some(&job_index) = self.jobs.get(self.num_added)
@@ -556,6 +567,7 @@ fn main() {
     }
 
     let num_render_shares = num_worker_render_shares + frame_worker.num_render_shares;
+    // Its contexts hand their free entries back to the tree, like those of the workers that ended.
     drop(frame_worker);
 
     // Every job runs once. One of a phase may run before that phase, but never after it.

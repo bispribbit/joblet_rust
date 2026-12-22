@@ -6,7 +6,9 @@
 //!
 //! "tree batch add traps an unregistered context" uses the context of another tree: a context is always bound here.
 //!
-//! A batch promises no order within a priority, so these tests look at which joblets come back.
+//! A batch spreads the cost of the atomic operations over several joblets, and keeps all the guarantees of single adds:
+//! every joblet enters, the priorities order the removals, and the accounting of the entries balances. It promises no
+//! order within a priority, so these tests look at which joblets come back.
 
 #![expect(
     clippy::tests_outside_test_module,
@@ -80,6 +82,7 @@ fn add_and_remove<S: TestSettings>() {
     check_one_batch::<S>(1, 37);
 }
 
+/// A batch of one must behave like a single add, without skipping any work.
 fn batch_of_one_is_a_single_add<S: TestSettings>() {
     let joblets = Joblets::new(1);
     let joblet = joblets.get(0);
@@ -97,6 +100,7 @@ fn batch_of_one_is_a_single_add<S: TestSettings>() {
     assert_eq!(tree.try_remove(&mut context), None);
 }
 
+/// An empty batch is valid, for callers with a dynamic fan-out, and must leave the tree unchanged.
 fn batch_of_none_does_nothing<S: TestSettings>() {
     let tree = TestTree::<S>::new(1).unwrap();
     let mut context = TestContext::new(&tree);
@@ -110,6 +114,7 @@ fn batch_of_none_does_nothing<S: TestSettings>() {
 fn context_of_another_tree_panics<S: TestSettings>() {
     const NUM_JOBLETS: u32 = 8;
 
+    // Without the validation of contexts, a release build has nothing to catch this, and it is undefined behavior.
     if !catches_foreign_contexts::<S>() {
         return;
     }
@@ -137,18 +142,22 @@ fn context_of_another_tree_panics<S: TestSettings>() {
     assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..NUM_JOBLETS);
 }
 
+/// A batch larger than one leaf must split across several leaves, instead of being truncated silently.
 fn spans_several_leaves<S: TestSettings>() {
     check_one_batch::<S>(1, S::NUM_JOBLETS_PER_LEAF_NODE * 5 + 7);
 }
 
+/// Fills an entire subtree with one batch, to test the exhaustion of its exact capacity.
 fn fills_a_subtree_exactly<S: TestSettings>() {
     check_one_batch::<S>(1, TestTree::<S>::NUM_JOBLETS_PER_SUBTREE);
 }
 
+/// A batch past the capacity of one subtree must borrow from a neighbor before it spills.
 fn borrows_from_a_neighbor_subtree<S: TestSettings>() {
     check_one_batch::<S>(2, TestTree::<S>::NUM_JOBLETS_PER_SUBTREE + 100);
 }
 
+/// A batch past the capacity of the tree must spill the excess, and the drain must return all of it.
 fn spills_past_the_tree<S: TestSettings>() {
     check_one_batch::<S>(1, TestTree::<S>::NUM_JOBLETS_PER_SUBTREE + 250);
 }
@@ -173,6 +182,7 @@ fn keeps_priority_order<S: TestSettings>() {
     assert_eq!(stats.num_total_joblets, NUM_JOBLETS);
     assert_eq!(stats.num_joblets, [NUM_JOBLETS_PER_BATCH; _]);
 
+    // The joblets of a priority are contiguous, so a removal out of order shows in the index of the joblet.
     for num_removed in 0..NUM_JOBLETS {
         let index = joblets.index_of(tree.try_remove(&mut context).unwrap());
 
@@ -195,7 +205,8 @@ fn interleaves_with_single_adds<S: TestSettings>() {
     let tree = TestTree::<S>::new(1).unwrap();
     let mut context = TestContext::new(&tree);
 
-    // Both kinds of adds share the entry cache and the allocation hint of the context, and the drain moves the hint.
+    // Both kinds of adds share the entry cache, the allocation hint and the free masks. Interleave them on one context
+    // to verify that neither leaves an invalid state behind. The drain after each round moves the hint.
     for round in 0..NUM_ROUNDS {
         let first_index = round * NUM_JOBLETS_PER_ROUND;
         let single_index = first_index + NUM_JOBLETS_PER_BATCH;
@@ -222,8 +233,11 @@ fn interleaves_with_single_adds<S: TestSettings>() {
     assert_empty(&tree, [&mut context]);
 }
 
-/// One write publishes a whole batch, so a parent bit that goes missing hides all of it. The workers share one subtree
-/// and drain until everything came back: a stranded batch hangs the test.
+/// The rule of the work masks under concurrent batches: a set bit may lie, a clear bit may not.
+///
+/// One write publishes several joblets, so a parent bit that goes missing hides all of them. The workers share one
+/// subtree, to contend as much as possible for the same leaves, and drain until everything came back: a stranded batch
+/// hangs the test.
 fn strands_no_work_under_concurrent_batches<S: TestSettings>() {
     const NUM_ITERATIONS: u32 = 20;
     const NUM_WORKERS: u32 = 4;
@@ -259,9 +273,11 @@ fn strands_no_work_under_concurrent_batches<S: TestSettings>() {
                     &joblets.pointers(first_index..first_index + NUM_JOBLETS_PER_BATCH),
                     batch_index % NUM_PRIORITIES as u32,
                 );
+                // Remove between the adds, so that removals race with the publishes of the other workers.
                 try_remove(&mut context);
             }
 
+            // A removal may miss, so go on until every joblet came back.
             while num_removed.load(Ordering::Relaxed) < NUM_JOBLETS {
                 try_remove(&mut context);
             }

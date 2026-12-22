@@ -4,9 +4,13 @@
 
 //! Port of `tests/sources/test_joblet_tree_park.cpp`.
 //!
-//! A removal is best effort: it can miss work while another call is in flight. Workers that park on an event count are
-//! still safe as long as every miss overlaps a call of a thread that is awake, and looks again. A miss that nobody
-//! owes would leave work in the tree until the next add. These tests look for such a miss.
+//! A removal is best effort: it can miss work while another call is in flight, and so can the last probe of a worker
+//! before it sleeps. Workers that park on an event count are still safe as long as every miss overlaps a call of a
+//! thread that is awake, and looks again. A miss that nobody owes would leave work in the tree until the next add.
+//! These tests look for such a miss.
+//!
+//! The contract is described under "A miss is owed to a call in flight" in `docs/details/miss_and_parking_guarantee.md`
+//! of the C++ library.
 
 #![expect(
     clippy::tests_outside_test_module,
@@ -69,11 +73,14 @@ fn remove_foreground_once<S: TestSettings>(
     tree.try_remove_masked(context, FOREGROUND_MASK, TestTree::<S>::ALL_SUBTREES_MASK)
 }
 
-/// Adds and removes at random on one thread, through nine contexts that share four subtrees and so trip over the
-/// stale bits of each other. With no other call in flight, a removal has no excuse to miss.
+/// Adds and removes at random on one thread, through nine contexts that share four subtrees and so trip over the stale
+/// bits of each other, which deferred clears leave at all four priorities. With no other call in flight, a removal has
+/// no excuse to miss: a drain of the local subtree that returned `None`, rather than going on to the root, would fail
+/// every run.
 ///
 /// The population goes up and down in waves, across empty, the size of a leaf, and more than the tree holds, which
-/// spills. With `mixes_masked_removals`, half of the removals only take foreground work.
+/// spills: the removals have to find the spilled joblets as well. With `mixes_masked_removals`, half of the removals
+/// only take foreground work.
 fn check_waves<S: TestSettings>(
     seed: u64,
     num_steps: u32,
@@ -184,6 +191,8 @@ fn masked_removal_misses_no_work_when_retried<S: TestSettings>() {
     check_waves::<S>(7, 50_000, 1024, true);
 }
 
+/// The deterministic check of a masked removal in a shared subtree with stale bits. With K priorities in the mask and
+/// no other call in flight, K + 1 attempts clear the K stale bits at most, and then reach the root and the spill lists.
 fn masked_removal_clears_the_stale_bits_of_its_subtree_and_then_steals<S: TestSettings>() {
     let joblets = Joblets::new(3);
     let tree = TestTree::<S>::new(2).unwrap();
@@ -192,7 +201,7 @@ fn masked_removal_clears_the_stale_bits_of_its_subtree_and_then_steals<S: TestSe
     let mut alias_context = TestContext::with_subtree(&tree, 2);
     let mut remote_context = TestContext::with_subtree(&tree, 1);
 
-    // Each of the two contexts leaves a stale bit at a priority of its own.
+    // Each of the two contexts leaves a stale bit at a priority of its own, so that there are two at once.
     for (context, index, priority) in [(&mut context, 0, REALTIME), (&mut alias_context, 1, HIGH)] {
         add(&tree, context, joblets.get(index), priority);
         assert_eq!(
@@ -231,8 +240,9 @@ enum Class {
     Background,
 }
 
-/// An event count with a list of the sleepers rather than one shared condition variable: a worker on a list has no
-/// wake on its way, which is what lets the tests tell stranded work from slow workers.
+/// An event count with a list of the sleepers rather than one shared condition variable. That makes the detection of
+/// stranded work exact: a worker on a list has no wake on its way, which is what lets the tests tell stranded work from
+/// slow workers.
 ///
 /// Both classes share one generation, so that an add makes every worker that is about to sleep look again, whatever
 /// its class. The lists are apart, so that an add of background work wakes a worker that can take it. The C++ tests
@@ -269,6 +279,8 @@ impl EventCount {
     }
 
     /// Wakes a worker that can take the work that an add just published at `priority`. Call it after every add.
+    ///
+    /// The new generation makes the workers of both classes that are about to sleep look again.
     fn notify_after_add(&self, priority: u32) {
         // Between the publish of the add and the load of the count, against the fence in `prepare_wait`: either this
         // thread sees the waiter, or the last probe of the waiter sees the work.
@@ -301,8 +313,8 @@ impl EventCount {
         self.num_waiters.fetch_add(1, SeqCst);
         let seen_generation = self.generation.load(Relaxed);
 
-        // Keeps the loads of the last probe behind the increment. On AArch64 they are `ldapr`, which can pass an
-        // earlier release store.
+        // Keeps the loads of the last probe behind the increment. On AArch64 the loads of a removal are `ldapr`, which
+        // can pass an earlier release store.
         fence(SeqCst);
 
         seen_generation
@@ -379,6 +391,7 @@ const DEBUG_DIVISOR: usize = if cfg!(debug_assertions) { 3 } else { 1 };
 /// The descendants of every job of a burst.
 const NUM_GENERATIONS: u32 = 2;
 
+/// What [`run_stress`] does.
 struct Stress {
     seed: u64,
     num_workers: usize,
@@ -396,13 +409,16 @@ struct Stress {
 
 /// Runs bursts of jobs, each of which has to be done before the next one starts: every burst ends with all workers
 /// about to sleep, where a miss that nobody owes strands work. A job adds its child to the subtree of its worker, so
-/// that adds race with the removals there.
+/// that adds of the workers race with the removals there. The bursts that overflow the tree exercise the spill lists.
 ///
 /// Detecting stranded work takes no timeout. A worker adds its child and notifies before it counts its job, so when
 /// every worker sleeps, with no wake on its way, a low count proves that the rest is in the tree with nobody to find
 /// it. The timeout only catches workers that never sleep.
 ///
-/// No heartbeat takes part: a thread that boosts would have to notify as well.
+/// No heartbeat takes part: a thread that boosts would have to notify after every boost that raises work.
+///
+/// On an M1, the C++ test catches a missing fence reliably: 10 of 10 runs fail without the one of the add. The windows
+/// of a few nanoseconds are left to the deterministic tests here, and to the oversubscribed ones.
 fn run_stress<S: TestSettings>(stress: &Stress) {
     const NUM_SUBTREES: u32 = 4;
     const MAX_SMALL_BURST: u32 = 8;
@@ -410,6 +426,7 @@ fn run_stress<S: TestSettings>(stress: &Stress) {
     let overflow_burst = NUM_SUBTREES * TestTree::<S>::NUM_JOBLETS_PER_SUBTREE * 5 / 4;
 
     let mut random = Random::new(stress.seed);
+    // All sizes are known up front, so that the pool has a job for every add, and never reuses one that is in the tree.
     let bursts: Vec<_> = (1..=stress.num_bursts)
         .map(|burst_number| {
             if burst_number.is_multiple_of(stress.overflow_burst_period) {
@@ -504,6 +521,7 @@ fn run_stress<S: TestSettings>(stress: &Stress) {
         let mut hang_detector = HangDetector::new(&num_dispatched);
 
         while num_dispatched.load(Acquire) != num_expected {
+            // The count only proves something after this: no worker can move it on once all of them sleep.
             if event_count.every_worker_sleeps() {
                 // Read the count again: it cannot change any more now that all of them sleep.
                 let num_jobs = num_expected - num_dispatched.load(Acquire);
@@ -590,6 +608,8 @@ fn strands_no_work_under_parked_workers<S: TestSettings>() {
     }
 }
 
+/// Foreground workers with masked removals and background workers without a mask, on one event count: both share its
+/// generation, and a foreground worker tries again after it announced its wait, as often as [`remove_foreground`] does.
 fn strands_no_work_under_parked_foreground_and_background_workers<S: TestSettings>() {
     let _guard = STRESS_LOCK.lock();
 

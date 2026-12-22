@@ -53,6 +53,8 @@ fn add_share<S: TestSettings>(
 }
 
 /// Removes joblets and adds them back, and returns the index of every joblet that it removed.
+///
+/// Every pass puts back what it took, at the same priority, so the backlog stays the same for the whole run.
 fn churn<S: TestSettings>(
     tree: &TestTree<S>,
     context: &mut TestContext<'_, S>,
@@ -82,7 +84,8 @@ fn drain_completely<S: TestSettings>(tree: &TestTree<S>, joblets: &Joblets) {
     assert_empty(tree, [&mut context]);
 }
 
-/// More workers than subtrees, all of them over capacity: consumers also run into the claims of their neighbours.
+/// More workers than subtrees, all of them over capacity: consumers also run into the claims of their neighbours, while
+/// producers hold them. Removals have to reach every joblet before the run ends.
 fn drain_list_reaches_every_joblet_under_a_multi_threaded_backlog<S: TestSettings>() {
     const NUM_PERMANENTLY_SPILLED: u32 = 4096;
 
@@ -104,6 +107,7 @@ fn drain_list_reaches_every_joblet_under_a_multi_threaded_backlog<S: TestSetting
         assert_eq!(num_accounted_entries(&stats), tree.capacity());
     };
 
+    // The threads fill the tree together, past its capacity, so that they also spill at the same time.
     std::thread::scope(|scope| {
         for thread_index in 0..NUM_THREADS {
             let (tree, joblets) = (&tree, &joblets);
@@ -128,12 +132,13 @@ fn drain_list_reaches_every_joblet_under_a_multi_threaded_backlog<S: TestSetting
     });
     assert_eq!(seen.len() as u32, NUM_THREADS * NUM_REMOVALS_PER_THREAD);
 
-    // A stack would bury the oldest spilled joblets.
+    // Every joblet ran at least once. A stack would bury the oldest spilled joblets under the steady adds.
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(seen.len(), joblets.len() as usize, "distinct joblets");
 
-    // A context holds the entries of up to two leaves: one per cache.
+    // A context holds the entries of up to two leaves: one per cache. That bounds the free entries that the workers
+    // returned at their end.
     check_backlog(NUM_THREADS * 2 * S::NUM_JOBLETS_PER_LEAF_NODE);
 
     drain_completely(&tree, &joblets);
@@ -141,8 +146,10 @@ fn drain_list_reaches_every_joblet_under_a_multi_threaded_backlog<S: TestSetting
 
 /// One spilled joblet per thread, so that the spill counts cross zero all the time.
 ///
-/// A drain that empties the spill lists of a subtree clears its bits in the parent, and has to restore them when a
-/// push raced with that. Otherwise the bit stays clear over a count that is not zero.
+/// The spill masks of the subtrees keep the invariant that a cleared bit may not lie. A drain that finds the spill
+/// lists of a subtree empty clears its bits in the parent, looks at the spill counts again, and restores the bits if a
+/// push raced with that. Otherwise the bit stays clear over a count that is not zero, and strands the lists. The drain
+/// at the end finds out.
 fn strands_no_spilled_joblet_when_a_spill_count_crosses_zero<S: TestSettings>() {
     const NUM_SPILLED_PER_THREAD: u32 = 1;
 
@@ -152,7 +159,8 @@ fn strands_no_spilled_joblet_when_a_spill_count_crosses_zero<S: TestSettings>() 
     let joblets = Joblets::new(num_adds_per_thread * NUM_THREADS);
     let tree = TestTree::<S>::new(NUM_SUBTREES).unwrap();
 
-    // Two threads per subtree. The contexts keep their caches from the fill to the churn.
+    // Two threads per subtree, so that each subtree starts with a small backlog. The contexts keep their caches from
+    // the fill to the churn.
     let mut contexts: Vec<_> = (0..NUM_THREADS).map(|_| TestContext::new(&tree)).collect();
 
     std::thread::scope(|scope| {

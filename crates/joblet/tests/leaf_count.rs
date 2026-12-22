@@ -4,8 +4,9 @@
 
 //! Port of `tests/sources/test_joblet_tree_leaf_count.cpp`.
 //!
-//! Every test case is ported, for the same leaf counts. Each runs with the default settings and with every other one
-//! flipped. The checks that trees and contexts are valid are not ported: they always are.
+//! Every test case is ported, for the same leaf counts. They go from 1 to 32, and the other tests cover the default of
+//! 64. Each runs with the default settings and with every other one flipped. The checks that trees and contexts are
+//! valid are not ported: they always are.
 
 #![expect(
     clippy::tests_outside_test_module,
@@ -167,7 +168,7 @@ fn removes_in_order_across_subtrees_and_aliases<S: TestSettings>() {
     assert_eq!(stats.num_total_joblets, joblets.len());
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
-    // The contexts take turns, so that the bias of each one moves on, until all of them miss.
+    // The contexts take turns until all of them miss, so that the bias of each one moves on across leaves and subtrees.
     let mut removed = Vec::new();
     let mut num_misses = 0;
 
@@ -288,10 +289,12 @@ fn boosts_resident_and_spilled_joblets<S: TestSettings>() {
     let stats = flushed_stats(&tree, &mut [&mut context]);
     assert_ne!(stats.num_spilled_joblets, 0);
 
+    // The first call raises low joblets to normal.
     assert_eq!(tree.boost_n(&mut boost_context, BUDGET), BUDGET);
     assert_eq!(tree.stats().num_joblets[Priority::Normal as usize], BUDGET);
 
-    // Enough calls for the cursor to wrap around a small tree and for the spill lists to get their turn.
+    // Enough calls for the cursor to wrap around a small tree, for the spill lists to get their turn, and for some
+    // joblets to rise on to high.
     let num_boosted: u32 = (1..16)
         .map(|_| tree.boost_n(&mut boost_context, BUDGET))
         .sum();

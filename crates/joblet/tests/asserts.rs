@@ -78,6 +78,7 @@ fn starved_removals_do_not_grow_the_context() {
         }
     }
 
+    // A context always holds the state of the starved removals, so turning them on adds no size.
     assert_eq!(
         size_of::<ThreadContext<'_, NUM_PRIORITIES, StarvedRemovals>>(),
         size_of::<ThreadContext<'_, NUM_PRIORITIES>>()

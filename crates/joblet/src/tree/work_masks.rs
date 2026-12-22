@@ -6,6 +6,9 @@
 //!
 //! A publish goes up from the leaf and stops at the first mask that was not empty. A clear goes up from an empty leaf,
 //! re-checks the child after every clear, and restores the bit, and every bit above it, when work appeared.
+//!
+//! The test for an empty mask in a publish is sound because it uses the value that our own read-modify-write returned.
+//! See `work_mask_invariant.md` and `multi_domain_tree.md` in `docs/details` of the C++ library.
 
 use super::{Tree, fetch_set_owned_bits};
 use crate::joblet::Joblet;
@@ -24,15 +27,18 @@ macro_rules! count_cascade {
     };
 }
 
+/// What an add returns: nothing, or the idle mask when the settings ask for it.
 pub(super) type AddResult<S> = <<S as TreeSettings>::IdleWake as IdleWakeMode>::AddResult;
 
 impl<const N: usize, S: TreeSettings> Tree<N, S> {
     /// Stores a joblet into an entry that the caller owns, and publishes it.
     #[inline]
     pub(super) fn publish_entry(&self, entry_index: u32, joblet: *mut Joblet, priority: u32) {
-        // The store comes before the arithmetic so that it issues ahead of the locked publish.
+        // The store comes before the arithmetic so that it issues ahead of the locked publish. That was worth about 3%
+        // on Zen+ in the C++ library.
         self.write_entry(entry_index, joblet);
 
+        // The leaf comes from the entry, because a borrowed entry belongs to another subtree.
         let leaf_index = entry_index / S::NUM_JOBLETS_PER_LEAF_NODE;
         let joblet_bit = 1 << (entry_index % S::NUM_JOBLETS_PER_LEAF_NODE);
 
@@ -41,7 +47,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
     /// Stores a run of joblets into entries of one leaf that the caller owns, and publishes them at once.
     ///
-    /// Takes as many joblets as `reserved_mask` has bits, from the start of `joblets`.
+    /// Takes as many joblets as `reserved_mask` has bits, from the start of `joblets`. Plain stores are enough, because
+    /// the release of that one publish makes all the entries visible together.
     #[inline]
     pub(super) fn publish_entries(
         &self,
@@ -109,6 +116,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         joblet: *mut Joblet,
         priority: u32,
     ) -> AddResult<S> {
+        // The store comes first, see `publish_entry`.
         self.write_entry(entry_index, joblet);
 
         let leaf_index = entry_index / S::NUM_JOBLETS_PER_LEAF_NODE;
@@ -117,6 +125,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.publish_work_masks_for_add(self.leaf(leaf_index), leaf_index, joblet_bit, priority)
     }
 
+    /// Like [`Self::publish_work_masks`] for an add, which returns the idle mask when the settings ask for it.
     #[inline(always)]
     pub(super) fn publish_work_masks_for_add(
         &self,
@@ -145,6 +154,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     }
 
     per_instruction_set! {
+        /// Like [`Self::publish_work_masks_above_leaf`] for an add, which returns the idle mask when the settings ask
+        /// for it.
         fn publish_work_masks_above_leaf_for_add(leaf_index: u32, priority: u32) -> AddResult<S> = publish_work_masks_above_leaf_for_add_body;
     }
 
@@ -158,6 +169,10 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.finish_add()
     }
 
+    /// Sets the bit of a leaf in its subtree, and the one of the subtree in the root, or in its domain, when the
+    /// subtree had none.
+    ///
+    /// Always inlined, for the callers that go on after the publish, like a batch: it costs them no call.
     #[inline(always)]
     pub(super) fn publish_work_masks_above_leaf_in_place(&self, leaf_index: u32, priority: u32) {
         // A borrowed entry belongs to another subtree, so the subtree comes from the leaf and not from the context.
@@ -190,6 +205,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
+    /// Sets the bit of a subtree in its domain, and the one of the domain in the root when the domain had none.
     #[inline(always)]
     fn publish_domain_work_bit(&self, priority: u32, subtree_index: u32) {
         let domain_index = self.domain_of(subtree_index);
@@ -221,7 +237,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             .fetch_or(1 << domain_index, Release);
     }
 
-    /// Clears the bit of a leaf in its subtree, and the bits above when it was the last one.
+    /// Clears the bit of a leaf in its subtree, checks the leaf again, and clears the bits above when it was the last
+    /// one.
     #[inline]
     pub(super) fn clear_work_masks(
         &self,
@@ -238,9 +255,12 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
         count_cascade!(subtree, num_clear_to_subtree);
 
+        // This has to be a read-modify-write, so that the clear and the adds of other threads share one modification
+        // order.
         let new_subtree_mask =
             subtree.pending_work(priority).fetch_and(!leaf_bit, AcqRel) & !leaf_bit;
 
+        // Check the leaf again, after the clear.
         if unlikely(leaf.pending_work(priority).load(Acquire) != 0) {
             subtree.pending_work(priority).fetch_or(leaf_bit, Release);
 
@@ -257,12 +277,16 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return;
         }
 
+        // This was the last leaf of the subtree with work: clear the bit above too.
         if !Self::IS_SINGLE_SUBTREE && unlikely(new_subtree_mask == 0) {
             self.clear_root_work_mask(priority, subtree_index, subtree);
         }
     }
 
-    /// Clears the bit of a subtree in the root, or in its domain, if it is set.
+    /// Clears the bit of a subtree in the root, or in its domain, if it is set. The load saves the read-modify-write
+    /// when the bit is clear already.
+    ///
+    /// Always inlined, to keep stack frames out of the hot removals.
     #[inline(always)]
     pub(super) fn clear_root_work_mask(
         &self,
@@ -285,6 +309,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     }
 
     /// Clears the bit of a subtree in the root, or in its domain, for a caller that saw it set.
+    ///
+    /// That saves another load of the shared line of the root, which the caller has just read.
     #[inline(always)]
     pub(super) fn clear_set_root_work_mask(
         &self,
@@ -310,6 +336,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             root_clear_pause();
         }
 
+        // Check the subtree again after the clear, and restore our bit if work appeared.
         if unlikely(subtree.pending_work(priority).load(Acquire) != 0) {
             self.root()
                 .pending_work(priority)
@@ -318,6 +345,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
+    /// Clears the bit of a subtree in its domain, checks the subtree again, and clears the bit of the domain when it
+    /// was the last one.
     #[inline]
     pub(super) fn clear_domain_work_bit(
         &self,
@@ -335,17 +364,19 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             .pending_work(priority)
             .fetch_and(!local_bit, AcqRel);
 
+        // Check the subtree again, and restore both levels: another thread may have cleared the bit of the domain.
         if unlikely(subtree.pending_work(priority).load(Acquire) != 0) {
             self.restore_domain_work_bit(priority, subtree_index);
             return;
         }
 
+        // This was the last subtree of the domain with work.
         if old_domain_mask & !local_bit == 0 {
             self.clear_top_work_mask(priority, domain_index);
         }
     }
 
-    /// Clears the bit of a domain in the root.
+    /// Clears the bit of a domain in the root, and restores it if a subtree of the domain has work again.
     #[inline]
     pub(super) fn clear_top_work_mask(&self, priority: u32, domain_index: u32) {
         let domain_bit = 1 << domain_index;

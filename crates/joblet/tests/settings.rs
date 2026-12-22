@@ -4,6 +4,9 @@
 
 //! Port of `tests/sources/test_joblet_tree_settings.cpp`.
 //!
+//! The settings are part of the type of a tree, and trees with different settings work in one program. These tests do
+//! not use the variants of the common tests, so that `Tree<4>` always has the default settings.
+//!
 //! Every test case is ported, and so are the static assertions that accept something. The ones that reject something
 //! need code that does not compile:
 //!
@@ -41,7 +44,11 @@ use joblet::{
 };
 
 tree_settings! {
-    /// Every setting that does not change the interface or the order of the removals.
+    /// Every setting that does not change the interface or the order of the removals: the switches are inverted, and
+    /// the boost period is another one.
+    ///
+    /// `STARVED_REMOVAL_PERIOD` stays 0, because these tests check the strict priority order. `Handle` and `IdleWake`
+    /// keep their defaults, because they change the types of the interface. All three have test files of their own.
     struct Flipped {
         const FREE_ENTRY_RELEASE_CACHE: bool = !DefaultSettings::FREE_ENTRY_RELEASE_CACHE;
         const FREE_ENTRY_CACHE_BY_POINTER: bool = !DefaultSettings::FREE_ENTRY_CACHE_BY_POINTER;
@@ -79,12 +86,12 @@ impl<const NUM_LEAVES: u32, const NUM_ENTRIES: u32> TreeSettings for Size<NUM_LE
 type SmallLeafTree = Tree<4, Size<8, 64>>;
 type TinyEntryTree = Tree<4, Size<64, 2>>;
 
-// The default type arguments.
+// The default type arguments are the default settings.
 const _: fn(Tree<4>) -> Tree<4, DefaultSettings> = |tree| tree;
 const _: fn(ThreadContext<'_, 4>) -> ThreadContext<'_, 4, DefaultSettings> = |context| context;
 const _: fn(BoostContext<'_, 4>) -> BoostContext<'_, 4, DefaultSettings> = |context| context;
 
-// What an add returns.
+// What an add returns: nothing, or the idle mask with idle wakes.
 const _: fn(<<DefaultSettings as TreeSettings>::IdleWake as IdleWakeMode>::AddResult) = |()| ();
 const _: fn(<<WithIdleWake as TreeSettings>::IdleWake as IdleWakeMode>::AddResult) -> IdleMask =
     |mask| mask;
@@ -96,7 +103,7 @@ const _: fn(&Tree<4, WithIdleWake>, &ThreadContext<'_, 4, WithIdleWake>) = |tree
     tree.claim_idle_worker(tree.idle_mask(), u64::MAX, u64::MAX);
 };
 
-// Only the leaf and entry counts change the capacity.
+// Only the leaf and entry counts change the capacity. No switch changes the size of a context.
 const _: () = {
     assert!(
         Tree::<4>::NUM_JOBLETS_PER_SUBTREE == Tree::<4, Flipped>::NUM_JOBLETS_PER_SUBTREE,
@@ -153,6 +160,7 @@ fn accepts_every_leaf_and_entry_count() {
     accepts::<Size<64, 32>>(2048);
 }
 
+/// Different settings make different types of trees and contexts.
 #[test]
 fn settings_are_part_of_the_type() {
     fn types_of<S: TreeSettings>() -> [TypeId; 3] {
@@ -176,6 +184,7 @@ fn settings_are_part_of_the_type() {
     }
 }
 
+/// Adds and removes in strict order across two subtrees, and checks that no entry gets lost.
 fn adds_and_removes<S: TestSettings>() {
     const NUM_PER_PRIORITY: u32 = 200;
 
@@ -184,7 +193,8 @@ fn adds_and_removes<S: TestSettings>() {
     let mut context = ThreadContext::new(&tree);
     let mut other_context = ThreadContext::new(&tree);
 
-    // The least important joblets go in first, and the most important ones into the other subtree.
+    // The least important joblets go in first, so that a removal in FIFO order would show. The most important ones go
+    // into the other subtree, so that the removals also cross subtrees.
     for priority in (0..NUM_PRIORITIES as u32).rev() {
         let context = if priority == 0 {
             &mut other_context
@@ -220,6 +230,7 @@ fn adds_and_removes<S: TestSettings>() {
     assert_empty(&tree, []);
 }
 
+/// Fills one subtree until it spills, boosts the low priority work, and checks that every joblet comes back.
 fn boosts_and_removes<S: TestSettings>() {
     const NUM_SPILLED: u32 = 64;
     const LOW: u32 = NUM_PRIORITIES as u32 - 1;
@@ -233,7 +244,7 @@ fn boosts_and_removes<S: TestSettings>() {
 
     add_range(&tree, &mut context, &joblets, 0..num_low, LOW);
 
-    // The low joblets now wait behind this one.
+    // The low joblets now wait behind this one, which is what makes them starve for a boost.
     add(&tree, &mut context, joblets.get(num_low), 0);
 
     assert_ne!(tree.stats().num_spilled_joblets, 0);
@@ -269,6 +280,7 @@ fn flipped_settings_boost() {
     boosts_and_removes::<Flipped>();
 }
 
+/// Both types of trees and contexts live side by side, each with its own state.
 #[test]
 fn two_trees_with_different_settings_work_side_by_side() {
     let joblets = Joblets::new(2);
@@ -277,7 +289,7 @@ fn two_trees_with_different_settings_work_side_by_side() {
     let mut default_context = ThreadContext::new(&default_tree);
     let mut flipped_context = ThreadContext::new(&flipped_tree);
 
-    // Both have the same type of statistics.
+    // Both have the same type of statistics, which only depends on the number of priorities.
     assert_eq!(default_tree.stats(), flipped_tree.stats());
 
     add(&default_tree, &mut default_context, joblets.get(0), 1);

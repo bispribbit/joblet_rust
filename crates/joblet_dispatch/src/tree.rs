@@ -11,6 +11,9 @@ use crate::table::{Erased, Table, table_of};
 use crate::{BoostContext, Build, ThreadContext, TreeStats};
 
 /// The subtrees of a [`Tree`]. Give every worker thread a subtree of its own.
+///
+/// Several domains add a mask level. Use them for more than 64 threads, or to group the subtrees by the cores that
+/// share a cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout<'sizes> {
     /// This many subtrees under one mask, up to 64: see [`joblet::SingleDomain`].
@@ -28,7 +31,8 @@ pub enum Layout<'sizes> {
 ///
 /// The methods are those of [`joblet::Tree`], which documents them.
 pub struct Tree {
-    // The pointers of the hot functions are copies, so that a call loads one line.
+    // The pointers of the hot functions are copies, so that a call loads one line. An add or a removal pays one load
+    // and one indirect call.
     add: unsafe fn(Erased, Erased, NonNull<Joblet>, u32),
     try_remove: unsafe fn(Erased, Erased) -> Option<NonNull<Joblet>>,
     try_remove_masked: unsafe fn(Erased, Erased, u32, u64) -> Option<NonNull<Joblet>>,
@@ -84,6 +88,8 @@ impl Tree {
     }
 
     /// Returns true if the tree has no work. See [`joblet::Tree::is_empty`].
+    ///
+    /// Read-only and best effort: it may return true while another thread moves a joblet inside the tree.
     pub fn is_empty(&self) -> bool {
         // SAFETY: the tree is of this table.
         unsafe { (self.table.is_empty)(self.pointer) }
@@ -95,7 +101,8 @@ impl Tree {
         unsafe { (self.table.contains_below)(self.pointer, priority) }
     }
 
-    /// Counts the joblets and the free entries. Flush the contexts first. See [`joblet::Tree::stats`].
+    /// Counts the joblets and the free entries. Flush the contexts first, so that the counts balance. See
+    /// [`joblet::Tree::stats`].
     pub fn stats(&self) -> TreeStats {
         // SAFETY: the tree is of this table.
         unsafe { (self.table.stats)(self.pointer) }
@@ -141,7 +148,7 @@ impl Tree {
         unsafe { (self.add_batch)(self.pointer, context, joblets, priority) };
     }
 
-    /// Removes one of the most important joblets. See [`joblet::Tree::try_remove`].
+    /// Removes one of the most important joblets, or returns `None` if it finds none. See [`joblet::Tree::try_remove`].
     ///
     /// # Panics
     /// If the context is of another tree.
@@ -183,7 +190,8 @@ impl Tree {
         unsafe { (self.table.try_remove_final)(self.pointer, context, priority_mask, steal_mask) }
     }
 
-    /// Raises up to `num_joblets` joblets of every priority by one. See [`joblet::Tree::boost_n`].
+    /// Raises up to `num_joblets` joblets of every priority by one, and returns how many it raised. See
+    /// [`joblet::Tree::boost_n`].
     ///
     /// # Panics
     /// If the context is of another tree.

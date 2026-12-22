@@ -26,10 +26,13 @@ const NUM_STEPS: usize = 1000;
 
 tree_settings! {
     struct ChainSettings {
-        // The tree of a serial chain is empty most of the time. Workers that poll it, and never park, would keep running
-        // into the bit that the default leaves behind.
+        // The tree of a serial chain is empty most of the time. Workers that poll it, and never park, would keep
+        // running into the bit that the default leaves behind. This clears it as soon as the leaf is empty. Keep the
+        // default when idle workers park.
         const DEFER_CACHED_LEAF_CLEAR: bool = false;
 
+        // Leaves out the check of the context in every call.
+        //
         // SAFETY: there is one tree with these settings, in `main`, so every context of this type is bound to it.
         const CONTEXT_VALIDATION: ContextValidation = unsafe { ContextValidation::unchecked() };
     }
@@ -53,6 +56,7 @@ struct Job {
     output: Option<u32>,
 }
 
+/// A link of the chain, which adds the next one when it runs.
 #[repr(C)]
 struct Step {
     joblet: Joblet,
@@ -106,6 +110,7 @@ fn run_chain(tree: &ChainTree) -> (usize, u64) {
         })
         .collect();
 
+    // A thread that uses two trees needs a context for each.
     let mut context = ThreadContext::new(tree);
 
     let add_step = |context: &mut ThreadContext<'_, 4, ChainSettings>, index: usize| {
@@ -152,6 +157,7 @@ fn main() {
     let job_tree = JobTree::new(1).expect("out of memory");
     let chain_tree = ChainTree::new(1).expect("out of memory");
 
+    // The settings change how a tree works inside. Its methods stay the same.
     let num_jobs_run = run_jobs(&job_tree, &mut jobs);
     let (num_steps_run, hash) = run_chain(&chain_tree);
 

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT (see LICENSE)
 
 //! The idle mask, see [`IdleWake`].
+//!
+//! See `idle_subtree_mask.md` and `miss_and_parking_guarantee.md` in `docs/details` of the C++ library.
 
 use super::{Tree, work_masks::AddResult};
 use crate::settings::{IdleMask, IdleWake, IdleWakeMode, RootStorage, TreeSettings};
@@ -18,6 +20,7 @@ pub(super) fn add_result<M: IdleWakeMode>(load_idle_mask: impl FnOnce() -> u64) 
 }
 
 impl<const N: usize, S: TreeSettings> Tree<N, S> {
+    /// Returns the mask of the subtrees, or of the domains, with an idle worker.
     #[inline(always)]
     fn idle_children(&self) -> &AtomicU64 {
         self.root.idle_children()
@@ -27,12 +30,15 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     #[inline(always)]
     pub(super) fn finish_add(&self) -> AddResult<S> {
         add_result::<S::IdleWake>(|| {
+            // The locked publish is a full barrier already on x86-64, so this only holds the compiler back there.
+            // Elsewhere it is a `SeqCst` fence before the relaxed load.
             full_barrier_after_rmw();
             self.idle_children().load(Relaxed)
         })
     }
 
-    /// Ends an add on a spill, whose last write can be a plain release store, so that it needs a real fence.
+    /// Ends an add on a spill, whose last write can be a plain release store, so that it needs a real fence on every
+    /// architecture.
     #[inline(always)]
     pub(super) fn finish_spilled_add(&self) -> AddResult<S> {
         add_result::<S::IdleWake>(|| {
@@ -51,6 +57,7 @@ impl<const N: usize, S: TreeSettings<IdleWake = IdleWake>> Tree<N, S> {
     pub fn announce_idle(&self, context: &ThreadContext<'_, N, S>) {
         self.assert_bound(context);
 
+        // With several domains, set the bit in the domain first, and then the one in the root whatever it was.
         if Self::IS_MULTI_DOMAIN {
             let domain_index = self.domain_of(context.subtree_index);
 
@@ -63,6 +70,8 @@ impl<const N: usize, S: TreeSettings<IdleWake = IdleWake>> Tree<N, S> {
                 .fetch_or(1 << context.subtree_index, SeqCst);
         }
 
+        // The loads of the last removal before the sleep must not move ahead of the announcement. This is a fence
+        // except on x86-64, where the locked operation is one.
         full_barrier_after_rmw();
     }
 
@@ -118,6 +127,8 @@ impl<const N: usize, S: TreeSettings<IdleWake = IdleWake>> Tree<N, S> {
                     return Some(bit.trailing_zeros());
                 }
 
+                // Try again with the mask that the operation returned, so that eligible workers that just went idle
+                // count too.
                 remaining_mask = old_idle_mask & eligible_mask;
             }
         }
@@ -125,6 +136,7 @@ impl<const N: usize, S: TreeSettings<IdleWake = IdleWake>> Tree<N, S> {
         None
     }
 
+    /// Claims the lowest idle subtree of a domain. Clears the bit of the domain in the root when it has none.
     fn claim_idle_worker_in_domain(&self, domain_index: u32) -> Option<u32> {
         if unlikely(domain_index >= self.nodes.num_domains) {
             return None;
@@ -161,6 +173,7 @@ impl<const N: usize, S: TreeSettings<IdleWake = IdleWake>> Tree<N, S> {
     /// Returns the idle mask after a full fence, for work that was not published by an add: call it after
     /// [`boost_n`](Self::boost_n) raised joblets.
     pub fn idle_mask(&self) -> IdleMask {
+        // A real fence, because a boost can end on a release store and not on a locked operation.
         fence(SeqCst);
 
         IdleMask(self.idle_children().load(Relaxed))

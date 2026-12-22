@@ -4,6 +4,8 @@
 
 //! Port of `tests/sources/test_joblet_tree_num_priorities.cpp`.
 //!
+//! Numbers of priorities other than the 4 of the common tests. Every variant of the settings goes through all of them.
+//!
 //! Not ported:
 //! * the static assertions that `boost_n` is constrained out of trees of one and two priorities: such a call fails to
 //!   compile in Rust as well, which an integration test cannot check
@@ -47,7 +49,7 @@ macro_rules! priority_count_tests {
 }
 
 // One and two priorities leave nothing to boost, three is the smallest count that does, and five and more go past the
-// named priorities.
+// named priorities of `joblet::Priority`.
 priority_count_tests! {
     one_priority: 1 => [
         removes_in_strict_priority_order,
@@ -104,7 +106,9 @@ fn removes_in_strict_priority_order<const N: usize, S: TestSettings>() {
 
     assert_eq!(tree.capacity(), Tree::<N, S>::NUM_JOBLETS_PER_SUBTREE);
 
-    // The least important block first, so that the order of the adds is not the expected one.
+    // One contiguous block per priority, so that the index of a joblet tells its priority. The least important block
+    // first, so that the order of the adds is not the expected one: a removal in FIFO order, or by locality, would
+    // show.
     for priority in (0..N as u32).rev() {
         for index in 0..NUM_JOBLETS_PER_PRIORITY {
             let joblet = joblets.get(priority * NUM_JOBLETS_PER_PRIORITY + index);
@@ -128,8 +132,9 @@ fn removes_in_strict_priority_order<const N: usize, S: TestSettings>() {
 }
 
 fn returns_every_joblet_that_spilled<const N: usize, S: TestSettings>() {
-    // The second half finds a full subtree and evicts less important joblets. With one priority there are none, and
-    // the new joblets spill themselves.
+    // The first half fills the subtree with every priority. The second half, all at priority 0, finds it full and
+    // evicts less important joblets into the spill lists. With one priority there are none, and the new joblets spill
+    // themselves.
     let num_resident = Tree::<N, S>::NUM_JOBLETS_PER_SUBTREE;
     let num_joblets = num_resident * 2;
 
@@ -156,9 +161,10 @@ fn returns_every_joblet_that_spilled<const N: usize, S: TestSettings>() {
     assert_eq!(stats.num_total_joblets, num_joblets);
     assert_eq!(stats.num_spilled_joblets, num_joblets - num_resident);
     assert_eq!(num_accounted_entries(&stats), num_resident);
+    // The counts per priority include the resident and the spilled joblets.
     assert_eq!(stats.num_joblets, num_added);
 
-    // Spill lists promise no order.
+    // Every joblet comes back once. Spill lists promise no order.
     let indices = drain(&tree, &mut context, &joblets);
     assert_each_removed_once(indices, 0..joblets.len());
 
@@ -168,7 +174,7 @@ fn returns_every_joblet_that_spilled<const N: usize, S: TestSettings>() {
 fn reports_what_it_contains_below_each_priority<const N: usize, S: TestSettings>() {
     let joblet = Joblet::new();
 
-    // A new tree each time: a deferred clear would leave a stale bit behind.
+    // One joblet at each priority. A new tree each time: a deferred clear would leave a stale bit in the root behind.
     for added_priority in 0..N as u32 {
         let tree = Tree::<N, S>::new(1).unwrap();
         let mut context = ThreadContext::new(&tree);
@@ -199,6 +205,7 @@ fn boosts_one_priority_a_call_and_never_into_priority_0<const N: usize, S: TestS
     let mut context = ThreadContext::new(&tree);
     let mut boost_context = BoostContext::new(&tree);
 
+    // Each priority below 0 climbs by one level per call, and stops at priority 1.
     for start_priority in 1..N as u32 {
         // More important work, without which nothing below it starves.
         add(&tree, &mut context, blocker, 0);
@@ -208,6 +215,7 @@ fn boosts_one_priority_a_call_and_never_into_priority_0<const N: usize, S: TestS
 
         // More calls than it takes to reach priority 1, where the joblet has to stay.
         for _ in 0..=N {
+            // A boost raises priority 2 and the less important ones. It never promotes priority 1 to priority 0.
             let can_be_raised = expected_priority >= 2;
 
             assert_eq!(
@@ -222,16 +230,18 @@ fn boosts_one_priority_a_call_and_never_into_priority_0<const N: usize, S: TestS
             assert_eq!(tree.stats().num_joblets, expected_counts);
         }
 
+        // The blocker at priority 0 still leaves before the boosted joblet.
         assert_eq!(tree.try_remove(&mut context), Some(blocker));
         assert_eq!(tree.try_remove(&mut context), Some(boosted));
         assert_eq!(tree.try_remove(&mut context), None);
     }
 
+    // An empty tree has nothing to boost.
     assert_eq!(tree.boost_n(&mut boost_context, 8), 0);
 }
 
 fn adds_a_batch_at_its_first_and_its_last_priority<const N: usize, S: TestSettings>() {
-    // More than the 64 entries of a leaf.
+    // More than the 64 entries of a leaf, so that each batch spans two leaves.
     const NUM_JOBLETS_PER_BATCH: u32 = 70;
 
     let joblets = Joblets::new(NUM_JOBLETS_PER_BATCH * 2);
@@ -255,6 +265,7 @@ fn adds_a_batch_at_its_first_and_its_last_priority<const N: usize, S: TestSettin
     assert_eq!(stats.num_total_joblets, NUM_JOBLETS_PER_BATCH * 2);
     assert_eq!(stats.num_joblets, expected_counts);
 
+    // All of priority 0 leaves before the least important priority, if there are both.
     let indices = drain(&tree, &mut context, &joblets);
     assert!(
         N == 1 || indices.is_sorted_by_key(|index| index / NUM_JOBLETS_PER_BATCH),

@@ -4,7 +4,11 @@
 
 //! Port of `tests/sources/test_joblet_tree_single_subtree.cpp`.
 //!
-//! A tree with the topology [`SingleSubtree`] has no root level, and every context shares its one subtree.
+//! A tree with the topology [`SingleSubtree`] has no root level, and every context shares its one subtree. The tests
+//! cover the number of subtrees, contexts that share one, batches, spills, masks, boosts, starved removals, tags and
+//! idle wakes. They also check that no removal misses work without a reason, and that concurrent stress loses nothing.
+//!
+//! Every test runs with the default settings and with the flipped ones, see `settings_and_flipped!`.
 //!
 //! Not ported: a context for an invalid tree, because [`Tree::new`] returns `None` instead of one, and the size of a
 //! tree of 0 subtrees, because [`Tree::size_in`] panics on it.
@@ -121,6 +125,8 @@ type SingleContext<'tree, S> = ThreadContext<'tree, NUM_PRIORITIES, S>;
 const _: () = {
     type DefaultTree = TestTree<common::Defaults>;
 
+    // The topology limits the tree to one subtree and leaves out the storage of the root. Any other number of subtrees
+    // takes the same memory.
     assert!(SingleTree::<Single>::MAX_SUBTREES == 1);
     assert!(size_of::<SingleTree<Single>>().is_multiple_of(SingleTree::<Single>::BUFFER_ALIGNMENT));
     assert!(SingleTree::<Single>::size_in(1) < DefaultTree::size_in(1));
@@ -129,7 +135,8 @@ const _: () = {
 
 /// Calls `remove` until it returned `num_joblets` joblets, or until it missed 16 times.
 ///
-/// A removal is best effort: it misses when it finds the trace of work that is gone.
+/// A removal is best effort: it misses when it finds the trace of work that is gone, such as a stale bit after a
+/// deferred clear.
 fn remove_all<T>(num_joblets: u32, mut remove: impl FnMut() -> Option<T>) -> Vec<T> {
     let mut removed = Vec::new();
     let mut num_misses = 0;
@@ -191,7 +198,7 @@ fn removes_in_priority_order_with_aliased_contexts<S: SingleSettings>() {
     let joblets = Joblets::new(NUM_TEST_JOBLETS);
     let tree = SingleTree::<S>::new(1).unwrap();
 
-    // They share the subtree, and each one scans it from a lane of its own.
+    // They share subtree 0, and each one scans it from a lane of its own.
     let mut contexts = [(); 5].map(|()| SingleContext::new(&tree));
     let num_contexts = contexts.len();
 
@@ -298,11 +305,11 @@ fn ignores_the_steal_mask_of_a_masked_removal<S: SingleSettings>() {
             .map(|joblet| priority_of(joblets.index_of(joblet)))
     };
 
-    // The priority mask still counts.
+    // The priority mask still counts: the priorities outside it stay in the tree.
     assert_eq!(take(1 << 0, 0), None);
     assert_eq!(take(1 << 3, 0), None);
 
-    // Every context owns the subtree, which a steal mask of 0 leaves.
+    // Every context owns the subtree, so even a steal mask of 0 leaves it to the call.
     for _ in 0..4 {
         assert_eq!(take(1 << 2, 0), Some(2));
     }
@@ -350,6 +357,7 @@ fn answers_contains_below_from_its_subtree_and_its_spill_counts<S: SingleSetting
     assert_eq!(tree.try_remove(&mut context), None);
     assert!(!tree.contains_below(3));
 
+    // Past the capacity, so that `contains_below` also has to look at the spill counts.
     add_range(&tree, &mut context, &joblets, 0..joblets.len(), 0_u32);
     assert_ne!(tree.stats().num_spilled_joblets, 0);
     assert!(tree.contains_below(1));
@@ -368,12 +376,14 @@ fn raises_resident_and_spilled_joblets_with_boost_n<S: SingleSettings>() {
     let mut context = SingleContext::new(&tree);
     let mut boost_context = BoostContext::new(&tree);
 
-    // A boost only raises work that waits behind more important work.
+    // A boost only raises work that waits behind more important work, so one joblet at priority 0 stays in the tree.
     add(&tree, &mut context, urgent, 0);
 
+    // Twice the capacity, so that half of the joblets spill.
     add_range(&tree, &mut context, &joblets, 0..num_low, 3_u32);
     assert_ne!(tree.stats().num_spilled_joblets, 0);
 
+    // Until priority 3 is empty: a call may spend its budget on joblets that an earlier one raised.
     for _ in 0..64 {
         if tree.stats().num_joblets[3] == 0 {
             break;
@@ -400,7 +410,8 @@ fn serves_a_starved_priority<S: SingleSettings>() {
     let tree = SingleTree::<S>::new(1).unwrap();
     let mut context = SingleContext::new(&tree);
 
-    // Half of the work at priority 1, and half at priority 3, which every fourth removal serves.
+    // Half of the work at priority 1, and half at priority 3, which every fourth removal serves, as
+    // `STARVED_REMOVAL_PERIOD` is 4.
     for index in 0..joblets.len() {
         let priority = if index < 200 { 1 } else { 3 };
         add(&tree, &mut context, joblets.get(index), priority);
@@ -449,9 +460,11 @@ where
     let mut worker = SingleContext::new(&tree);
     let mut producer = SingleContext::new(&tree);
 
+    // No worker is idle, so the add returns an empty mask.
     assert_eq!(add(&tree, &mut producer, joblet, 0), IdleMask(0));
     assert_eq!(tree.try_remove(&mut worker), Some(joblet));
 
+    // The worker announces that it is idle and misses. The next add returns bit 0, for the only subtree.
     tree.announce_idle(&worker);
     assert_eq!(tree.try_remove(&mut worker), None);
 
@@ -462,9 +475,11 @@ where
     assert_eq!(tree.try_remove(&mut worker), Some(joblet));
 }
 
-/// A removal that overlaps no other call must find a joblet whenever there is one.
+/// A removal that overlaps no other call must find a joblet whenever there is one, as in the test of the same name in
+/// `park.rs`.
 ///
-/// The contexts leave stale bits behind for each other, and a miss on one priority has to go on to the next ones.
+/// The deferred clears of the contexts leave stale bits behind for each other, and a miss on one priority has to go on
+/// to the next ones.
 fn misses_no_work_when_no_other_call_runs<S: SingleSettings>() {
     const NUM_STEPS: u32 = 200_000;
 
@@ -520,7 +535,8 @@ fn misses_no_work_when_no_other_call_runs<S: SingleSettings>() {
     assert_empty(&tree, &mut contexts);
 }
 
-/// Four threads add and remove past the capacity of the only subtree, so that their evictions and spills race.
+/// Four threads add and remove past the capacity of the only subtree, so that their evictions and spills race. Every
+/// joblet has to come back once, and every free entry as well.
 fn hands_every_joblet_back_under_concurrent_adds_and_removals<S: SingleSettings>() {
     const NUM_THREADS: u32 = 4;
 

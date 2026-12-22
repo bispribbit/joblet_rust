@@ -93,11 +93,14 @@ pub use crate::thread_context::ThreadContext;
 pub use crate::tree::{Tree, TreeInPlace};
 
 /// The maximum number of priorities of any tree: the work masks of a leaf and its free mask share 128 bytes.
+///
+/// Each of them takes 8 bytes: one work mask per priority plus the free mask, so 15 priorities fill the line.
 pub const MAX_PRIORITIES: usize = 15;
 
 /// Nodes, trees and contexts are aligned to this size, and padded to it, so that no two of them share a line.
 ///
-/// 128 bytes on x86-64, where the prefetcher pulls lines in pairs, and 256 bytes on `AArch64`, like
+/// 128 bytes on x86-64, where the prefetcher of many processors (such as Zen+) pulls lines of 64 bytes in pairs, even
+/// when the program is compiled for a generic one, and 256 bytes on `AArch64`, like
 /// `std::hardware_destructive_interference_size` with GCC and Clang.
 pub const FALSE_SHARING_SIZE: usize = if cfg!(target_arch = "aarch64") {
     256

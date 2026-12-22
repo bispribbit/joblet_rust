@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT (see LICENSE)
 
 //! Removals: the priority walk, the root scan, and the queries.
+//!
+//! See `descent_and_tail_calls.md`, `steal_order_policies.md` and `multi_domain_tree.md` in `docs/details` of the C++
+//! library.
 
 use core::marker::PhantomData;
 use core::ptr;
@@ -92,7 +95,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         return target.subtree;
     }
 
-    /// Loads a mask of the priority walk.
+    /// Loads a mask of the priority walk, relaxed or with acquire: see [`TreeSettings::RELAXED_PRIORITY_WALK`].
     #[inline(always)]
     fn load_for_walk(mask: &crate::sync::AtomicU64) -> u64 {
         mask.load(if S::RELAXED_PRIORITY_WALK {
@@ -124,6 +127,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return invalid_context_trap();
         }
 
+        // Serve a lower priority now and then. This is a jump too, so that a removal has no stack frame.
         if S::STARVED_REMOVAL_PERIOD != 0 {
             context.starved_removal.countdown -= 1;
 
@@ -132,10 +136,15 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             }
         }
 
+        // Start in our own subtree to stay local. The walk hands over to the root scan when more important work is
+        // elsewhere, and to the spill lists when every priority reads empty.
         self.try_remove_from_subtree(context, Self::subtree_index_of_context(context))
     }
 
     /// Walks the priorities, and hands over to a cold path as soon as one has work. Every hand-over is a jump.
+    ///
+    /// Unrolled, so that every priority has its own branches and constant offsets, and always inlined, so that a
+    /// removal is one function without a stack frame.
     #[inline(always)]
     pub(super) fn try_remove_from_subtree(
         &self,
@@ -149,12 +158,14 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
             if unlikely(subtree_mask != 0) {
                 if S::RELAXED_PRIORITY_WALK {
-                    // Pairs the relaxed load with the publish. The root scan needs no fence: it loads again.
+                    // Pairs the relaxed load with the release of the publish. A miss skips this fence, and so does the
+                    // root scan, which loads the mask of each subtree again with acquire.
                     fence(Acquire);
                 }
 
                 let target = self.drain_target(subtree, subtree_index, PRIORITY);
 
+                // Hand over the mask as well, so that the drain does not load it again.
                 return if S::SPLIT_DRAIN {
                     self.drain_local(context, target, subtree_mask)
                 } else {
@@ -162,17 +173,21 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 };
             }
 
+            // Our subtree has no work at this priority: look at the others.
             if !Self::IS_SINGLE_SUBTREE {
                 let root_mask = Self::load_for_walk(self.root().pending_work(PRIORITY));
 
+                // Test the whole mask first, so that the common case of an empty one does not compute our own bit.
                 if unlikely(root_mask != 0) {
                     if Self::IS_MULTI_DOMAIN {
-                        // The bit of our own domain may stand for another subtree of it: the root scan finds out.
+                        // The bit of our own domain may stand for another subtree of it: the root scan finds out,
+                        // clears stale bits and skips our own subtree.
                         return self.try_remove_from_root(context, PRIORITY, root_mask);
                     }
 
                     let subtree_bit = 1 << subtree_index;
 
+                    // Our subtree is empty, so its root bit is stale. A cold function clears it.
                     if unlikely(root_mask & subtree_bit != 0) {
                         return self.clear_root_work_mask_and_retry(
                             context,
@@ -181,16 +196,21 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                         );
                     }
 
+                    // Another subtree has work at this priority, and our own bit is not in the mask.
                     return self.try_remove_from_root(context, PRIORITY, root_mask);
                 }
             }
         });
 
+        // Every priority reads empty across the tree: skip the root scan and look at the spill lists.
         self.try_remove_spilled_joblet_on_miss(context)
     }
 
     per_instruction_set! {
-        /// Clears the stale root bit of our empty subtree, and goes on.
+        /// Clears the stale root bit of our empty subtree, and goes on: with the root scan when other subtrees have
+        /// work at this priority, or else with the walk from the start.
+        ///
+        /// Out of line, so that a removal has no stack frame and saves no registers.
         fn clear_root_work_mask_and_retry(context: &mut ThreadContext<'_, N, S>, priority: u32, subtree_index: u32) -> *mut Joblet = clear_root_work_mask_and_retry_body;
     }
 
@@ -242,6 +262,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         priority: u32,
         subtree_mask: u64,
     ) -> *mut Joblet {
+        // Compare with our own subtree here, because the root scan looks at it too: its bit is back in the masks that
+        // are loaded below the first priority.
         if S::NUM_LEAF_NODES_PER_SUBTREE >= BULK_STEAL_MIN_LEAVES
             && context.bulk_steal_armed != 0
             && subtree_index != context.subtree_index
@@ -269,6 +291,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         subtree_lane_mask: u64,
     ) -> *mut Joblet {
         while root_mask != 0 {
+            // The next subtree from our lane on. It wraps to the lowest one when there is none left above.
             let subtree_bit = scan_bit_from(root_mask, subtree_lane_mask);
             let subtree_index = subtree_bit.trailing_zeros();
             let subtree = self.subtree(subtree_index);
@@ -276,6 +299,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             // Load the mask here so that a stale root bit is cleared before the drain.
             let subtree_mask = subtree.pending_work(priority).load(Acquire);
 
+            // The root bit is stale: clear it here.
             if unlikely(subtree_mask == 0) {
                 self.clear_root_work_mask(priority, subtree_index, subtree);
             } else {
@@ -291,6 +315,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 }
             }
 
+            // Go on with the next subtree in our own copy of the mask.
             root_mask &= !subtree_bit;
         }
 
@@ -299,6 +324,9 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
     per_instruction_set! {
         /// Scans the other subtrees from `start_priority` down. The caller found every priority above it empty.
+        ///
+        /// A starved removal is the exception: it comes here for a priority that waits behind another one, and with the
+        /// bit of our own subtree still in `start_root_mask`.
         pub(super) fn try_remove_from_root(context: &mut ThreadContext<'_, N, S>, start_priority: u32, start_root_mask: u64) -> *mut Joblet = try_remove_from_root_body;
     }
 
@@ -340,6 +368,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             subtree_lane_mask = lane_and_above_mask(context.subtree_index);
         }
 
+        // This has to stay a jump.
         self.try_remove_spilled_joblet_on_miss(context)
     }
 
@@ -360,7 +389,10 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         )
     }
 
-    /// Splits the subtree lane of a context, through its cache of the last one.
+    /// Splits the subtree lane of a context, through its cache of the last one: that saves a load of the domain map
+    /// when repeated steals stay in one lane.
+    ///
+    /// The high 16 bits of the cache hold the subtree, and the low 16 bits its entry in the domain map.
     #[inline(always)]
     fn decode_context_lanes(&self, context: &mut ThreadContext<'_, N, S>) -> (u32, u32) {
         let subtree_lane = Self::BIAS.subtree_lane(context.descent_bias);
@@ -372,6 +404,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
         let cached_lane = context.lane_domain_cache;
 
+        // A branch and not a select, so that a hit skips the load of the table.
         let domain_map = if likely(cached_lane >> 16 == subtree_index) {
             cached_lane & 0xFFFF
         } else {
@@ -387,7 +420,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     }
 
     /// Tries the first subtree from the lane on in the domain of the lane, with few live registers, and leaves
-    /// everything else to [`Self::try_remove_from_domains_slow`].
+    /// everything else to [`Self::try_remove_from_domains_slow`]: a miss, a stale bit, our own subtree, and an armed
+    /// bulk steal.
     #[inline(always)]
     fn try_remove_from_lane_domain(
         &self,
@@ -399,7 +433,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
         if likely(root_mask & (1 << lane_domain_index) != 0 && context.bulk_steal_armed == 0) {
             // This is `lane_domain_index`, but it depends on the root mask, so that the processor does not load the
-            // shared mask of the domain ahead of time when its root bit is clear.
+            // shared mask of the domain ahead of time when its root bit is clear. That load cost 6% to 9% on Zen+ in
+            // the C++ library.
             let domain_index =
                 (root_mask & lane_and_above_mask(lane_domain_index)).trailing_zeros();
             let domain_mask = self
@@ -445,6 +480,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     }
 
     per_instruction_set! {
+        /// The whole root scan of a tree of several domains. Out of line, so that the fast path pays for no stack
+        /// frame.
         fn try_remove_from_domains_slow(context: &mut ThreadContext<'_, N, S>, start_priority: u32, start_root_mask: u64) -> *mut Joblet = try_remove_from_domains_slow_body;
     }
 
@@ -462,6 +499,9 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     }
 
     /// Scans the domains from `start_priority` down, without `excluded_subtree_index` at that first priority.
+    ///
+    /// The first priority starts at the lanes of the bias. Always inlined, because this takes more arguments than Win64
+    /// passes in registers.
     #[inline(always)]
     pub(super) fn try_remove_from_domains(
         &self,
@@ -505,6 +545,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                         return joblet;
                     }
                 } else if self.root().pending_work(priority).load(Relaxed) & lane_domain_bit != 0 {
+                    // The root bit is stale.
                     self.clear_top_work_mask(priority, lane_domain_index);
                 }
             }
@@ -533,6 +574,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             excluded_subtree_index = INVALID_INDEX;
         }
 
+        // This has to stay a jump.
         self.try_remove_spilled_joblet_on_miss(context)
     }
 
@@ -560,6 +602,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 .load(Acquire);
 
             if unlikely(domain_mask == 0) {
+                // The root bit is stale: clear it if it is still set.
                 if self.root().pending_work(priority).load(Relaxed) & domain_bit != 0 {
                     self.clear_top_work_mask(priority, domain_index);
                 }
@@ -589,6 +632,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         ptr::null_mut()
     }
 
+    /// Scans the subtrees of `domain_mask` in one domain at one priority, from the lane up, and clears stale bits on
+    /// the way.
     #[inline(always)]
     fn try_remove_from_domain_at_priority(
         &self,
@@ -607,6 +652,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
             domain_mask &= !local_bit;
 
+            // Load the mask here so that a stale bit is cleared before the drain.
             let subtree = self.subtree(subtree_index);
             let subtree_mask = subtree.pending_work(priority).load(Acquire);
 
@@ -616,6 +662,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             }
 
             if subtree_index == excluded_subtree_index {
+                // The caller drained our own subtree already.
                 continue;
             }
 
@@ -634,7 +681,11 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         ptr::null_mut()
     }
 
-    /// Goes on at `start_priority` after the drain of a tree of one subtree missed, for example on a stale bit.
+    /// Goes on at `start_priority` after the drain of a tree of one subtree missed, for example on a stale bit that
+    /// [`TreeSettings::DEFER_CACHED_LEAF_CLEAR`] left.
+    ///
+    /// It walks the lower priorities, so that a thread does not miss work before it parks. Out of line, so that its
+    /// callers have no stack frame.
     #[inline(never)]
     pub(super) fn try_remove_from_priorities(
         &self,
@@ -655,10 +706,14 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             }
         }
 
+        // This has to stay a jump.
         self.try_remove_spilled_joblet_on_miss(context)
     }
 
     /// Returns true if the tree has resident or spilled work at a priority, as far as this thread can tell.
+    ///
+    /// Relaxed loads are enough: a query orders no data, and a removal or a boost that follows synchronizes on its own.
+    /// The spilled joblets need their own look, because they set no bit in the work masks.
     #[inline(always)]
     fn has_work_at(&self, priority: u32) -> bool {
         if Self::IS_SINGLE_SUBTREE {
@@ -697,7 +752,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     /// one place of the tree to another.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        // The work masks first, so that a tree with work leaves the line of the spilled masks alone.
+        // The work masks first, so that a tree with work leaves the line of the spilled masks alone. Relaxed loads are
+        // enough, see `has_work_at`.
         unroll_priorities!(N, 0, |PRIORITY| {
             let pending_work = if Self::IS_SINGLE_SUBTREE {
                 self.subtree(0).pending_work(PRIORITY)
@@ -710,6 +766,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             }
         });
 
+        // These are all on one line, so combine them before a single branch.
         let mut spilled_children = 0;
 
         unroll_priorities!(N, 0, |PRIORITY| {

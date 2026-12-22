@@ -8,7 +8,9 @@
 //! such a stream of jobs twice, first alone, when the low priority jobs do not move, and then with a thread that calls
 //! [`Tree::boost_n`] on a timer.
 //!
-//! * A boost raises a joblet by one priority and leaves it in its subtree. It never raises into priority 0.
+//! * A boost raises a joblet by one priority and leaves it in its subtree. It never raises into priority 0, whose
+//!   latency stays protected.
+//! * The heartbeat has a [`BoostContext`], which owns no subtree and never removes work.
 //! * The period of the heartbeat and its budget decide how much low priority work gets done at least.
 //! * A long job runs in slices. In between it asks [`Tree::contains_below`] whether more important work waits, and if
 //!   so, adds itself again.
@@ -30,6 +32,7 @@ type WorkContext<'tree> = ThreadContext<'tree, 4>;
 
 const NUM_BACKGROUND_JOBS: u32 = 32;
 const NUM_LONG_JOB_SLICES: u32 = 8;
+/// The background jobs and the long one.
 const NUM_LOW_JOBS: u32 = NUM_BACKGROUND_JOBS + 1;
 
 /// How long the stream runs without a heartbeat.
@@ -37,12 +40,14 @@ const STARVATION_TIME: Duration = Duration::from_millis(20);
 
 /// A low priority job needs two boosts to get to the priority of the stream.
 const HEARTBEAT_PERIOD: Duration = Duration::from_millis(1);
+/// How many joblets of every priority a tick raises at most.
 const NUM_BOOSTS_PER_TICK: u32 = 2;
 
+/// The most that the main thread waits for one step of the run with a heartbeat.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 enum JobKind {
-    /// Adds itself again until the stream stops.
+    /// A high priority job that adds itself again, which keeps the stream full until it stops.
     Stream,
     Background,
     /// Steps aside between two slices when more important work waits.
@@ -51,7 +56,8 @@ enum JobKind {
     },
 }
 
-/// A unit of work, with its joblet first so that a pointer to one is a pointer to the other.
+/// A unit of work, with its joblet first so that a pointer to one is a pointer to the other. The alignment keeps two
+/// jobs off the same cache line, because different threads write to them.
 ///
 /// Threads share jobs by reference, so what changes is atomic. Relaxed is enough for that: the add and the removal
 /// of a job already order everything before the one ahead of everything after the other.
@@ -124,6 +130,8 @@ impl WorkerPool<'_> {
                 self.run_job(&mut context, job);
             }
         }
+
+        // The context goes away here and hands its free entries back to the tree, before `main` reads the statistics.
     }
 
     fn run_job(&self, context: &mut WorkContext<'_>, job: &Job) {
@@ -147,6 +155,7 @@ impl WorkerPool<'_> {
         }
     }
 
+    /// Runs the slices of a job, and steps aside between two of them when more important work waits.
     fn run_long_job(&self, context: &mut WorkContext<'_>, job: &Job, num_slices_left: &AtomicU32) {
         loop {
             job.compute();
@@ -157,7 +166,8 @@ impl WorkerPool<'_> {
                 return;
             }
 
-            // Against its own priority, even if a boost got it here. This only reads the masks of the root.
+            // Against its own priority, even if a boost got it here. Cheap and best effort: this only reads the masks
+            // of the root.
             if self.tree.contains_below(job.priority.into()) {
                 self.num_long_job_yields.fetch_add(1, Ordering::Relaxed);
 
@@ -176,7 +186,8 @@ impl WorkerPool<'_> {
         let mut num_boosted = 0;
 
         while is_running.load(Ordering::Relaxed) {
-            // If workers sleep, wake some when this raised anything.
+            // Only raises the priorities that more important work keeps waiting. If workers sleep, wake some when this
+            // raised anything.
             num_boosted += u64::from(self.tree.boost_n(&mut context, NUM_BOOSTS_PER_TICK));
             num_ticks += 1;
 
@@ -208,7 +219,8 @@ fn main() {
         std::thread::available_parallelism().map_or(2, |num_cores| num_cores.get() as u32);
     let num_workers = num_cores.saturating_sub(1).clamp(1, 4);
 
-    // Enough that some always wait. The jobs come before the tree, so that they are still alive when it is gone.
+    // Four stream jobs per worker are enough that some always wait. The jobs come before the tree, so that they are
+    // still alive when it is gone.
     let num_streams = 4 * num_workers;
     let stream_jobs =
         (0..num_streams).map(|index| Job::new(JobKind::Stream, Priority::High, index));
@@ -261,13 +273,13 @@ fn main() {
             scope.spawn(move || pool.run_worker(context));
         }
 
-        // First, no heartbeat.
+        // First, no heartbeat: the low priority jobs stay where they are.
         std::thread::sleep(STARVATION_TIME);
 
         let num_stream_jobs_run = pool.num_stream_jobs_run.load(Ordering::Relaxed);
         let num_low_jobs_starved = pool.num_low_jobs_left.load(Ordering::Acquire);
 
-        // Then, with one.
+        // Then, with one, until all the low priority jobs are done.
         let begin = Instant::now();
         let heartbeat = scope.spawn(|| pool.run_heartbeat(&is_heartbeat_running));
         let is_low_work_done = wait_for_zero(&pool.num_low_jobs_left);

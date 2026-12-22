@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT (see LICENSE)
 
 //! Port of `tests/sources/test_joblet_tree_priority_mask.cpp`.
+//!
+//! Masked removals from the subtree of the caller, from other ones and from the spill lists. They have to respect both
+//! masks, keep the priority order, and lose nothing while other threads work on the tree.
 
 #![expect(
     clippy::tests_outside_test_module,
@@ -88,7 +91,8 @@ impl Jobs {
         }
     }
 
-    /// Removes joblets with these masks until there are none, and returns their priorities.
+    /// Removes joblets with these masks until there are none, checks each one against the priority mask, and returns
+    /// their priorities.
     fn drain<S: TestSettings>(
         &self,
         tree: &TestTree<S>,
@@ -130,7 +134,8 @@ fn priority_mask_takes_only_the_priorities_it_holds_in_order<S: TestSettings>() 
         jobs.add(&tree, &mut context, indices, priority);
     }
 
-    // An empty mask, and one that only holds a priority that the tree does not have.
+    // An empty mask, and one that only holds a priority that the tree does not have, find nothing although there is
+    // work.
     for mask in [0, 1 << NUM_PRIORITIES] {
         assert_eq!(
             tree.try_remove_masked(&mut context, mask, ALL_SUBTREES),
@@ -146,6 +151,7 @@ fn priority_mask_takes_only_the_priorities_it_holds_in_order<S: TestSettings>() 
         jobs.drain(&tree, &mut context, 1 << HIGH | 1 << NORMAL, ALL_SUBTREES),
         in_order(NUM, &[HIGH, NORMAL])
     );
+    // `u32::MAX` holds every priority. Only realtime work is left by now.
     assert_eq!(
         jobs.drain(&tree, &mut context, u32::MAX, ALL_SUBTREES),
         in_order(NUM, &[REALTIME])
@@ -192,6 +198,7 @@ fn priority_mask_reaches_another_subtree_after_its_own_subtree_empties<S: TestSe
     let mut context = TestContext::with_subtree(&tree, 0);
     let mut other_context = TestContext::with_subtree(&tree, 1);
 
+    // High work at home, and low work in the other subtree.
     jobs.add(&tree, &mut context, 0..NUM, HIGH);
     jobs.add(&tree, &mut other_context, NUM..NUM * 2, LOW);
 
@@ -204,8 +211,8 @@ fn priority_mask_reaches_another_subtree_after_its_own_subtree_empties<S: TestSe
         assert_eq!(remove(), Some(HIGH));
     }
 
-    // The deferred clear of the last leaf leaves a stale bit at the high priority. One call misses on it and clears
-    // it, and the next one steals.
+    // The deferred clear of the last leaf leaves a stale bit at the high priority. One call misses on it and clears it,
+    // and the next one steals. Work that is left allows no second miss in a row.
     let mut num_misses = 0;
 
     for _ in 0..NUM {
@@ -216,6 +223,7 @@ fn priority_mask_reaches_another_subtree_after_its_own_subtree_empties<S: TestSe
         assert_eq!(priority, Some(LOW), "after {num_misses} misses");
     }
 
+    // Without deferred clears there is no stale bit, and so no miss.
     assert_eq!(num_misses, u32::from(S::DEFER_CACHED_LEAF_CLEAR));
     assert_eq!(remove(), None);
 
@@ -237,12 +245,13 @@ fn priority_mask_takes_spilled_joblets_of_its_priorities_only<S: TestSettings>()
     jobs.add(&tree, &mut context, spilled.clone(), LOW);
     assert_eq!(tree.stats().num_spilled_joblets, NUM_SPILLED);
 
+    // There is no normal work, neither in an entry nor on a spill list.
     assert_eq!(
         tree.try_remove_masked(&mut context, 1 << NORMAL, ALL_SUBTREES),
         None
     );
 
-    // Spill lists are first in, first out here.
+    // Spill lists are first in, first out here: a masked drain returns the joblets in the order of their adds.
     for index in spilled {
         assert_eq!(
             tree.try_remove_masked(&mut context, 1 << LOW, ALL_SUBTREES),
@@ -273,6 +282,8 @@ fn steal_mask_takes_work_only_from_the_subtrees_it_holds<S: TestSettings>() {
     let mut normal_context = TestContext::with_subtree(&tree, 2);
     let mut realtime_context = TestContext::with_subtree(&tree, 3);
 
+    // Subtree 0 starts empty, and each of the others has work of one priority. The steal mask limits the subtrees that
+    // a call may take from, and the strict priority order holds between those.
     let low_jobs = 0..NUM;
     jobs.add(&tree, &mut high_context, NUM..NUM * 2, HIGH);
     jobs.add(&tree, &mut normal_context, NUM * 2..NUM * 3, NORMAL);
@@ -301,8 +312,8 @@ fn steal_mask_takes_work_only_from_the_subtrees_it_holds<S: TestSettings>() {
         in_order(NUM, &[NORMAL, LOW])
     );
 
-    // A steal mask can hold work back, but never lets less important work go first: the realtime work of subtree 3
-    // is outside the mask, and comes out before the work that the call may take.
+    // A steal mask can hold work back, but never lets less important work go first: the realtime work of subtree 3 is
+    // outside the mask, and comes out before the work of subtrees 0 and 1 that the call may take.
     jobs.add(&tree, &mut context, low_jobs, LOW);
     assert_eq!(
         jobs.drain(&tree, &mut context, ALL_PRIORITIES, 1 << 1),
@@ -328,6 +339,7 @@ fn steal_mask_holds_a_call_back_while_the_work_outside_it_is_all_there_is<S: Tes
 
     jobs.add(&tree, &mut other_context, 0..1, REALTIME);
 
+    // The only work is outside the mask.
     for _ in 0..4 {
         assert_eq!(
             tree.try_remove_masked(&mut context, ALL_PRIORITIES, 0),
@@ -371,6 +383,7 @@ fn steal_mask_takes_spilled_joblets_only_from_the_subtrees_it_holds<S: TestSetti
         );
     }
 
+    // In the order of their adds, as above.
     for index in spilled {
         assert_eq!(
             tree.try_remove_masked(&mut context, 1 << LOW, 1 << 1),
@@ -422,7 +435,7 @@ fn contains_and_contains_below_report_resident_and_spilled_work<S: TestSettings>
     assert_eq!(tree.try_remove(&mut context), None);
     assert_has_no_work();
 
-    // More than the tree holds.
+    // More than the tree holds, so that some of the work is spilled.
     jobs.add(&tree, &mut context, 0..jobs.joblets.len(), LOW);
     assert_has_low_work_only();
 
@@ -450,6 +463,7 @@ fn try_remove_final_clears_local_stale_bits_and_reaches_remote_work<S: TestSetti
     let remote_job = joblets.get(2);
     add(&tree, &mut remote_context, remote_job, HIGH);
 
+    // The first call alone clears both stale bits and steals the remote job.
     for (priority_mask, expected) in [
         (FOREGROUND, Some(remote_job)),
         (FOREGROUND, None),
@@ -568,6 +582,7 @@ fn run_masked_workers<S: TestSettings>(masks: [(u32, u64); NUM_STRESS_WORKERS as
     assert_empty(&tree, []);
 }
 
+/// A pair of workers for the realtime and high work, and a pair for the normal and low work, over all subtrees.
 fn priority_masks_lose_no_joblet_against_concurrent_removals<S: TestSettings>() {
     run_masked_workers::<S>([
         (FOREGROUND, ALL_SUBTREES),

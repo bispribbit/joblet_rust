@@ -4,7 +4,11 @@
 
 //! Picks the instructions of the tree at run time, with `joblet_dispatch` instead of `joblet`.
 //!
-//! Runs the same jobs through every build that this processor supports, in a tree of one domain and in one of several.
+//! The crate compiles the tree twice, for the baseline of the program and for a higher level of the architecture, and
+//! each build has both kinds of trees: with one domain and with several. A tree gets the fastest build that the
+//! processor runs, unless the program asks for another one.
+//!
+//! This runs the same jobs through every build that this processor supports, in both kinds of trees.
 
 #![expect(
     unsafe_code,
@@ -60,6 +64,7 @@ fn run_jobs(build: Build, layout: Layout<'_>) {
         job.has_run.set(true);
     }
 
+    // Free entries in a context do not count as free, so return them before looking at the statistics.
     context.flush();
     assert!(jobs.iter().all(|job| job.has_run.get()), "a job is lost");
     assert_eq!(tree.stats().num_total_joblets, 0, "the tree is empty");
@@ -81,11 +86,13 @@ fn main() {
         );
     }
 
+    // What `Tree::new` takes. The processor is only asked once.
     println!("selected build : {}", Build::selected().name());
 
     for build in [Build::Fast, Build::Portable] {
         if build.is_supported() {
             run_jobs(build, Layout::SingleDomain(1));
+            // One element per domain, with its number of subtrees.
             run_jobs(build, Layout::Domains(&[1]));
         }
     }

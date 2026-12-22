@@ -17,6 +17,7 @@ use joblet::{
     SingleDomain, SingleSubtree, ThreadContext, Tree, TreeSettings, tree_settings,
 };
 
+/// A xorshift generator, which gives the C++ side the same numbers.
 struct Random(u32);
 
 impl Random {
@@ -37,6 +38,7 @@ impl Random {
     }
 }
 
+/// A hash of all the results so far, which depends on their order.
 struct Hash(u64);
 
 impl Hash {

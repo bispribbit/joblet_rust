@@ -70,12 +70,15 @@ fn tree_has_subtrees_or_does_not_exist<S: TestSettings>() {
     assert_eq!(stats.num_joblets, [0; _]);
 }
 
+/// `Tree::new_in` builds a tree in memory of the caller, without an allocator. The buffer holds the tree object at its
+/// start, and the arrays of the subtrees right after it.
 fn builds_in_a_buffer_of_the_caller<S: TestSettings>() {
     const NUM_SUBTREES: u32 = 2;
 
     let alignment = TestTree::<S>::BUFFER_ALIGNMENT;
     let size = TestTree::<S>::size_in(NUM_SUBTREES);
 
+    // The arrays grow with the subtrees, and are padded to whole lines.
     assert!(size > TestTree::<S>::size_in(1));
     assert_eq!(TestTree::<S>::size_in(1) % alignment, 0);
 
@@ -106,7 +109,7 @@ fn builds_in_a_buffer_of_the_caller<S: TestSettings>() {
         add_and_remove_one(&tree, &mut context, &joblets, Priority::Normal);
     }
 
-    // A smaller tree in the same buffer starts from scratch.
+    // A smaller tree in the same buffer starts from scratch, and keeps nothing of the old one.
     let tree = TestTree::<S>::new_in(&mut buffer[..size], 1).unwrap();
 
     let stats = tree.stats();
@@ -123,7 +126,8 @@ fn builds_in_a_buffer_of_the_caller<S: TestSettings>() {
     reason = "the tree lives in the buffer behind the lock"
 )]
 fn builds_in_static_storage<S: TestSettings>() {
-    // Only `size_in` as a constant makes this compile. The flipped settings do not change the size.
+    // `size_in` is a `const fn`, so that a caller can size a static buffer at compile time. Only `size_in` as a
+    // constant makes this compile. The flipped settings do not change the size.
     const SIZE: usize = Tree::<{ common::NUM_PRIORITIES }, Defaults>::size_in(1);
 
     // Aligned for every target.
@@ -144,6 +148,8 @@ fn builds_in_static_storage<S: TestSettings>() {
     add_and_remove_one(&tree, &mut context, &joblets, Priority::Low);
 }
 
+/// A boxed tree has the alignment of the tree, `FALSE_SHARING_SIZE`, and its arrays are an allocation of their own,
+/// which it frees when it is dropped.
 fn builds_on_the_heap<S: TestSettings>() {
     let joblets = Joblets::new(1);
     let tree = Box::new(TestTree::<S>::new(2).unwrap());
@@ -188,6 +194,7 @@ fn add_and_remove_single_threaded<S: TestSettings>() {
 
     let mut removed = Vec::new();
 
+    // The removals return the joblets in strict priority order, from realtime down to low.
     for priority in [0, 0, 1, 2, 3] {
         let joblet = tree.try_remove(&mut context).unwrap();
         removed.push(joblets.index_of(joblet));
@@ -203,12 +210,14 @@ fn add_and_remove_single_threaded<S: TestSettings>() {
     check_stats([0; _]);
 }
 
+/// Two trees share no memory, no count of contexts and no work masks.
 fn two_trees_are_independent<S: TestSettings>() {
     const NUM_JOBLETS_PER_TREE: u32 = 8;
 
     let first_joblets = Joblets::new(NUM_JOBLETS_PER_TREE);
     let second_joblets = Joblets::new(NUM_JOBLETS_PER_TREE);
 
+    // With different numbers of subtrees, to tell them apart.
     let first_tree = TestTree::<S>::new(1).unwrap();
     let second_tree = TestTree::<S>::new(2).unwrap();
 
@@ -219,6 +228,7 @@ fn two_trees_are_independent<S: TestSettings>() {
     assert_eq!(first_context.subtree_index(), 0);
     assert_eq!(second_context.subtree_index(), 0);
 
+    // The adds alternate between the trees, so that a mask that leaks into the other tree shows in the statistics.
     for index in 0..NUM_JOBLETS_PER_TREE {
         add(
             &first_tree,
@@ -244,12 +254,14 @@ fn two_trees_are_independent<S: TestSettings>() {
     assert_eq!(second_stats.num_total_joblets, NUM_JOBLETS_PER_TREE);
     assert_eq!(second_stats.num_joblets, [0, NUM_JOBLETS_PER_TREE, 0, 0]);
 
-    // `index_of` panics for the joblet of the other tree.
+    // Empties the first tree, while the second one keeps all its joblets. `index_of` panics for the joblet of the other
+    // tree.
     let removed = drain(&first_tree, &mut first_context, &first_joblets);
     assert_each_removed_once(removed, 0..NUM_JOBLETS_PER_TREE);
     assert_eq!(first_tree.stats().num_total_joblets, 0);
     assert_eq!(second_tree.stats().num_total_joblets, NUM_JOBLETS_PER_TREE);
 
+    // Without the first tree, the second one still has its memory and its work.
     drop(first_context);
     drop(first_tree);
 

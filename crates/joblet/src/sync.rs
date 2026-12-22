@@ -82,8 +82,9 @@ pub fn full_barrier_after_rmw() {
 
 /// Serializes the core briefly after a contended clear or restore of a root mask.
 ///
-/// `lfence` drains dispatch on x86-64 (`pause` does not and recovers almost none of the gain), and `isb` flushes the
-/// pipeline on `AArch64`. This is an optimization only: other targets do nothing.
+/// `lfence` drains dispatch on x86-64 (`pause`, about 5 cycles on Zen+, does not and recovers almost none of the gain),
+/// and `isb` flushes the pipeline on `AArch64` (`yield` is a no-op on Apple silicon). This is an optimization only:
+/// other targets do nothing, and neither do loom and Miri.
 #[inline(always)]
 #[cfg_attr(
     any(loom, miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))),

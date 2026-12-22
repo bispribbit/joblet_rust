@@ -50,16 +50,21 @@ fn drain_in_order<S: TestSettings>(
 }
 
 fn ordering_across_subtrees<S: TestSettings>() {
+    // One leaf of joblets per priority, in one array: the index tells the priority.
     const NUM_JOBLETS: u32 = 64;
 
-    // The consumer owns the subtree with the low priority work and steals first, or the one with the realtime work.
-    // Contexts bind round robin, so the order of their creation decides.
+    // Both placements of the consumer on two subtrees. When it owns the subtree with the low priority work, it must
+    // skip its local work and steal the realtime work through the root. When it owns the one with the realtime work, it
+    // drains that first and then steals.
+    // Contexts bind round robin, from subtree 0 of every tree, so the three of them land on subtrees 0, 1 and 0:
+    // whether this one is created before or after the workers selects the subtree that it owns.
     for owns_realtime_subtree in [false, true] {
         let joblets = Joblets::new(NUM_JOBLETS * 2);
         let tree = TestTree::<S>::new(2).unwrap();
 
         let early_context = owns_realtime_subtree.then(|| TestContext::new(&tree));
 
+        // One worker after the other, so that they get different subtrees.
         for (first_index, priority) in [(0, Priority::Low), (NUM_JOBLETS, Priority::Realtime)] {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -80,6 +85,8 @@ fn ordering_across_subtrees<S: TestSettings>() {
         assert_eq!(stats.num_joblets[Priority::Realtime as usize], NUM_JOBLETS);
         assert_eq!(stats.num_joblets[Priority::Low as usize], NUM_JOBLETS);
 
+        // The priority order holds for the whole tree: every realtime joblet leaves before any low one, whichever
+        // subtree the consumer owns.
         drain_in_order(&tree, &mut main_context, &joblets, NUM_JOBLETS, |index| {
             index >= NUM_JOBLETS
         });
@@ -88,6 +95,8 @@ fn ordering_across_subtrees<S: TestSettings>() {
     }
 }
 
+/// Realtime work in four subtrees, so that the scan of the root has to visit several subtrees at the same priority
+/// before it drops to the low one.
 fn ordering_with_work_spread_over_many_subtrees<S: TestSettings>() {
     const NUM_SUBTREES: u32 = 5;
     const NUM_REALTIME_SUBTREES: u32 = 4;
@@ -100,6 +109,7 @@ fn ordering_with_work_spread_over_many_subtrees<S: TestSettings>() {
     let mut contexts: Vec<_> = (0..NUM_SUBTREES).map(|_| TestContext::new(&tree)).collect();
 
     // The consumer owns subtree 0, which holds only low priority work: a drain of the local work first would show.
+    // Every realtime joblet comes from another subtree, through the root.
     add_range(
         &tree,
         &mut contexts[0],
@@ -108,6 +118,7 @@ fn ordering_with_work_spread_over_many_subtrees<S: TestSettings>() {
         Priority::Low,
     );
 
+    // The realtime joblets go to subtrees 1 to 4.
     for index in 0..NUM_REALTIME_JOBLETS {
         let context = &mut contexts[1 + (index % NUM_REALTIME_SUBTREES) as usize];
         let joblet = joblets.get(NUM_LOW_JOBLETS + index);
@@ -122,6 +133,7 @@ fn ordering_with_work_spread_over_many_subtrees<S: TestSettings>() {
     assert_eq!(stats.num_joblets[Priority::Low as usize], NUM_LOW_JOBLETS);
     assert_eq!(stats.num_spilled_joblets, 0);
 
+    // Every realtime joblet of the four subtrees has to come out before the first low one.
     drain_in_order(
         &tree,
         &mut contexts[0],

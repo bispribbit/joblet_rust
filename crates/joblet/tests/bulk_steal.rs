@@ -7,8 +7,8 @@
 //! Every test case is ported.
 //!
 //! A thief that loses a reservation claims a run of joblets from one leaf, and moves what it does not run into its own
-//! subtree. Only contention triggers that, so every test has several thieves on one victim, and checks the entries
-//! as well as the joblets.
+//! subtree. Only contention triggers that, so every test has several thieves on one victim, and checks the entries as
+//! well as the joblets, to catch entries that are lost or duplicated.
 
 #![expect(
     clippy::tests_outside_test_module,
@@ -41,6 +41,8 @@ variant_tests! {
 const NUM_LEAVES: u32 = 64;
 
 /// Removes every joblet of the tally, with one thread per context.
+///
+/// A bulk steal guarantees which joblets come back, and not in which order, so the tally only counts.
 fn drain_with_thieves<S: TestSettings>(
     tree: &TestTree<S>,
     contexts: &mut [TestContext<'_, S>],
@@ -56,6 +58,7 @@ fn drain_with_thieves<S: TestSettings>(
                 // They start together, or the first one drains the tree alone.
                 wait_for_all(num_ready, num_thieves as u32);
 
+                // A removal is best effort, so try again after a miss.
                 while tally.num_removed() < tally.num_joblets() {
                     if let Some(joblet) = tree.try_remove(context) {
                         tally.record(joblet);
@@ -73,6 +76,7 @@ fn moves_work_into_the_subtrees_of_the_thieves<S: TestSettings>() {
     let tree = TestTree::<S>::new(NUM_THIEVES + 1).unwrap();
     let mut producer = TestContext::with_subtree(&tree, 0);
 
+    // All of the joblets are in subtree 0, so that every thief contends for the same victim.
     add_range(
         &tree,
         &mut producer,
@@ -127,6 +131,7 @@ fn returns_what_it_cannot_seat<S: TestSettings>() {
 
     let tally = Tally::new(&joblets);
 
+    // Both thieves run at the same time, so that they contend for subtree 0 and have to roll their bulk steals back.
     drain_with_thieves(&tree, &mut thieves, &tally);
     tally.assert_complete();
 
@@ -134,6 +139,7 @@ fn returns_what_it_cannot_seat<S: TestSettings>() {
     assert_empty(&tree, []);
 }
 
+/// Feeds subtree 0 again and again, while seven thieves drain it and move runs into their own subtrees.
 fn strands_no_work_with_many_thieves<S: TestSettings>() {
     const NUM_THIEVES: u32 = 7;
     const NUM_ITERATIONS: u32 = 64;
@@ -165,6 +171,7 @@ fn strands_no_work_with_many_thieves<S: TestSettings>() {
         }
 
         for iteration in 1..=NUM_ITERATIONS {
+            // All of them into subtree 0, so that enough leaves hold work for a bulk steal.
             add_range(
                 &tree,
                 &mut producer,
@@ -187,5 +194,6 @@ fn strands_no_work_with_many_thieves<S: TestSettings>() {
     assert_eq!(num_wrong, 0);
     assert_eq!(tally.num_unknown(), 0);
 
+    // Every entry that the joblets moved through is back in the tree.
     assert_empty(&tree, [&mut producer]);
 }

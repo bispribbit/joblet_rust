@@ -6,8 +6,10 @@
 //!
 //! Every test case is ported.
 //!
-//! A removal starts to scan where the last one of its context stopped. The first context of a tree starts at entry 0,
-//! and an add takes the first free entry, so in a new tree joblet `i` is in entry `i`.
+//! A removal starts to scan where the last one of its context stopped, rather than at bit 0. The tree takes the first
+//! lane of a context from a counter that starts at 0, so the first context of a tree starts at entry 0. An add does not
+//! move the allocation hint, and takes the first free entry, so in a new tree joblet `i` is in entry `i`. This lets the
+//! tests map joblets to leaves and lanes.
 
 #![expect(
     clippy::tests_outside_test_module,
@@ -56,11 +58,13 @@ fn drains_in_one_pass<S: TestSettings>() {
         Priority::Normal,
     );
 
+    // In one pass: a scan that fails to wrap would strand the bits below its start, and miss while work remains.
     assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..NUM_JOBLETS);
     assert_eq!(tree.stats().num_total_joblets, 0);
 }
 
 fn rotates_within_a_leaf<S: TestSettings>() {
+    // One full leaf, to look at the lanes of the joblets without the choice of the leaf.
     const NUM_JOBLETS: u32 = 64;
 
     let joblets = Joblets::new(NUM_JOBLETS);
@@ -78,7 +82,8 @@ fn rotates_within_a_leaf<S: TestSettings>() {
     let removed = drain(&tree, &mut context, &joblets);
     assert_eq!(removed.len(), NUM_JOBLETS as usize);
 
-    // Two checks, to tell a new first lane from a scan that skips or repeats an entry.
+    // The bias moves one entry past each removal, so a leaf drains in the order of its entries, with one wrap. Two
+    // checks, to tell a new first lane from a scan that skips or repeats an entry.
     let first = removed[0];
     assert_eq!(first, 0);
     assert!(
@@ -89,7 +94,10 @@ fn rotates_within_a_leaf<S: TestSettings>() {
 }
 
 fn does_not_starve_a_high_leaf<S: TestSettings>() {
-    // One joblet in the second leaf. A scan from bit 0 would only ever find the joblets that go back to the first.
+    // One full leaf, and one joblet in the second leaf. Every removed joblet goes back at once, and the entry cache and
+    // the allocation hint reuse the entries of the same leaf. A scan from bit 0 would only ever find the joblets that
+    // go back to the first leaf. The bias moves past each removed entry, so that the first leaf cannot starve the
+    // second.
     const NUM_JOBLETS: u32 = 65;
 
     let joblets = Joblets::new(NUM_JOBLETS);
@@ -106,6 +114,7 @@ fn does_not_starve_a_high_leaf<S: TestSettings>() {
 
     let mut num_times_removed = [0; NUM_JOBLETS as usize];
 
+    // Two full passes over the joblets have to visit every one of them.
     for _ in 0..NUM_JOBLETS * 2 {
         let joblet = tree.try_remove(&mut context).unwrap();
         num_times_removed[joblets.index_of(joblet) as usize] += 1;
@@ -122,9 +131,13 @@ fn does_not_starve_a_high_leaf<S: TestSettings>() {
 /// Removes and adds joblets in turn, in a subtree whose population does not change, and returns how many joblets no
 /// owner removed in the second half of the run.
 ///
+/// This is the benchmark `bm_fairness_one_subtree` of the C++ library, from the moment on where its thieves hold what
+/// they took. The number of joblets is constant, and each add reuses the entry that the removal of the same context
+/// released, so the walk repeats itself on every lap.
+///
 /// A thief takes `num_captured` joblets out first, which leaves a leaf short. A bias that moves on after a fixed number
-/// of removals then falls into step with the end of that leaf, for about half of the counts, and skips the same part
-/// of a full leaf on every lap. The walk is deterministic, so one thread is enough to see it.
+/// of removals then falls into step with the end of that leaf, for about half of the counts, and skips the same part of
+/// a full leaf on every lap. The walk is deterministic, so one thread is enough to see it.
 fn count_never_removed<S: TestSettings>(
     num_joblets: u32,
     num_owners: u32,
@@ -135,7 +148,8 @@ fn count_never_removed<S: TestSettings>(
     /// middle of another leaf.
     const OWNER_LANE_STRIDE: u32 = 7;
 
-    // The walk repeats itself once it has settled, which takes two owners less than half of the laps.
+    // Eight laps per owner. The walk repeats itself once it has settled, which takes two owners less than half of the
+    // laps, so more of them would add nothing.
     let num_removals_per_owner = 8 * num_joblets;
 
     let joblets = Joblets::new(num_joblets);
@@ -144,6 +158,7 @@ fn count_never_removed<S: TestSettings>(
     let mut owners: Vec<_> = (0..num_owners)
         .map(|owner_index| TestContext::with_subtree(&tree, owner_index * OWNER_LANE_STRIDE))
         .collect();
+    // The thief starts on the lane of the first owner, and takes the lowest entries.
     let mut thief = TestContext::with_subtree(&tree, 0);
 
     add_range(
@@ -158,7 +173,7 @@ fn count_never_removed<S: TestSettings>(
         .map(|_| tree.try_remove(&mut thief).unwrap())
         .collect();
 
-    // The owners add to the entries that this frees.
+    // Return the entries of these joblets to the free masks. The owners add to them.
     thief.flush();
 
     let mut inflight: Vec<VecDeque<_>> = owners
@@ -206,6 +221,7 @@ fn count_never_removed<S: TestSettings>(
 fn check_static_population<S: TestSettings>(num_joblets: u32, num_owners: u32) {
     const MAX_NUM_CAPTURED: u32 = 128;
 
+    // One check that lists all failures, instead of one for each of the 256 configurations.
     let failures: Vec<_> = [1, 4]
         .into_iter()
         .flat_map(|num_inflight| {
@@ -222,8 +238,9 @@ fn check_static_population<S: TestSettings>(num_joblets: u32, num_owners: u32) {
     );
 }
 
-// The C++ library measured these populations, and the lane stride, against a bias that counts removals: 126 of the 256
-// configurations starved a joblet in both tests. Measure again before changing them.
+// The C++ library measured these populations, and the lane stride, against a bias that steps on a global count of
+// removals: 126 of the 256 configurations starved a joblet, both with 512 joblets and one owner, and with 1024 joblets
+// and two. Measure again before changing them.
 
 fn reaches_every_leaf_of_a_static_population<S: TestSettings>() {
     check_static_population::<S>(8 * S::NUM_JOBLETS_PER_LEAF_NODE, 1);

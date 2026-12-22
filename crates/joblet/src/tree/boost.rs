@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT (see LICENSE)
 
 //! Boosts: a heartbeat thread raises joblets that wait behind more important work by one priority at a time.
+//!
+//! See `boost.md` in `docs/details` of the C++ library.
 
 #![expect(
     clippy::indexing_slicing,
@@ -44,10 +46,12 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
         // From the top, so that no joblet is raised twice.
         for priority in FIRST_BOOSTED_PRIORITY..N as u32 {
+            // Nothing more important keeps this priority waiting.
             if !self.contains_below(priority) {
                 continue;
             }
 
+            // The spill lists go first once per period, and the resident joblets the other times.
             let num_boosts = &mut context.num_boosts_since_spilled_first[priority as usize];
             *num_boosts += 1;
 
@@ -109,6 +113,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             );
         }
 
+        // The next call goes on after the last joblet that this one raised.
         if last_boosted != INVALID_INDEX {
             context.cursor[priority as usize] = last_boosted + 1;
         }
@@ -297,6 +302,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         priority: u32,
         num_joblets: u32,
     ) -> u32 {
+        // A relaxed hint.
         let spilled_children = self.spilled_children(priority);
 
         if likely(spilled_children == 0) || num_joblets == 0 {
@@ -316,6 +322,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 num_joblets - num_boosted,
             );
 
+            // The next call goes on after this subtree, so that the boosts spread over all of them.
             if num_taken != 0 {
                 num_boosted += num_taken;
                 *spill_cursor = subtree_index + 1;
@@ -325,6 +332,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         };
 
         if Self::IS_MULTI_DOMAIN {
+            // From the subtree of the cursor to the last one, and then from the first one.
             let mut is_done = false;
 
             for (begin_index, end_index) in [
@@ -350,6 +358,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             for offset in 0..num_subtrees {
                 let subtree_index = (start_subtree_index + offset) % num_subtrees;
 
+                // Skip a subtree without spilled joblets at this priority, to leave its spill line alone.
                 if spilled_children & (1 << subtree_index) != 0 && !boost_subtree(subtree_index) {
                     break;
                 }

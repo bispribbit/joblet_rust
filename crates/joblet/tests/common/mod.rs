@@ -45,6 +45,8 @@ impl<S> TestSettings for S where
 }
 
 tree_settings! {
+    /// The default of every option on this target. Each of the settings below overrides a single one, and they all keep
+    /// the rest.
     pub struct Defaults {}
 }
 tree_settings! {
@@ -63,22 +65,28 @@ tree_settings! {
     }
 }
 tree_settings! {
+    /// A variant of its own, because no other one clears the bit of the leaf that the context adds to right away. The
+    /// stress tests that look for stranded work are sized against that path.
     pub struct NoDeferClear {
         const DEFER_CACHED_LEAF_CLEAR: bool = false;
     }
 }
 tree_settings! {
+    /// A second copy of the whole drain, with the reservation and the clear of an emptied leaf, that no other variant
+    /// compiles.
     pub struct NoDrainSplit {
         const SPLIT_DRAIN: bool = false;
     }
 }
 tree_settings! {
+    /// Shows that the tests which hand a tree the context of another one are guarded, see [`catches_foreign_contexts`].
     pub struct NoValidateContext {
         // SAFETY: only a test that skips this variant hands a tree the context of another one.
         const CONTEXT_VALIDATION: ContextValidation = unsafe { ContextValidation::unchecked() };
     }
 }
 tree_settings! {
+    /// The two walks have a variant each, because the default depends on the target.
     pub struct AcquireWalk {
         const RELAXED_PRIORITY_WALK: bool = false;
     }
@@ -201,19 +209,26 @@ pub(crate) use settings_tests;
 /// The number of priorities of the common tests.
 pub const NUM_PRIORITIES: usize = 4;
 
-/// Well below the capacity of a subtree, so that tests stay on the common paths.
+/// Well below the capacity of a subtree, so that tests stay on the common paths of the adds and removals. Tests that
+/// fill or overflow a subtree compute their counts from the constants of the tree.
 pub const NUM_TEST_JOBLETS_PER_PRIORITY: u32 = 500;
 pub const NUM_TEST_JOBLETS: u32 = NUM_PRIORITIES as u32 * NUM_TEST_JOBLETS_PER_PRIORITY;
 
 pub type TestTree<S> = Tree<NUM_PRIORITIES, S>;
 pub type TestContext<'tree, S> = ThreadContext<'tree, NUM_PRIORITIES, S>;
 
-/// The entries that are free or hold a resident joblet: the capacity of the tree once every context is flushed.
+/// Counts the entries that are free or hold a resident joblet.
+///
+/// This is the capacity of the tree once every context is flushed. Another number means that an entry was assigned
+/// twice, or that one leaked. It returns the count, so that a failed assert prints the exact numbers.
 pub const fn num_accounted_entries<const N: usize>(stats: &TreeStats<N>) -> u32 {
     stats.num_free_entries + stats.num_total_joblets - stats.num_spilled_joblets
 }
 
 /// Flushes the contexts and returns the statistics of their tree.
+///
+/// A context holds free entries between operations, and the statistics do not count them until a flush returns them.
+/// Flush only where a test measures, so that the rest of it still exercises the caches.
 pub fn flushed_stats<const N: usize, S: TreeSettings>(
     tree: &Tree<N, S>,
     contexts: &mut [&mut ThreadContext<'_, N, S>],

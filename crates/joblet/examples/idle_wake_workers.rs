@@ -32,6 +32,7 @@ use std::time::Instant;
 
 use joblet::{IdleMask, IdleWake, Joblet, Priority, ThreadContext, Tree, tree_settings};
 
+// With this setting, an add returns the idle subtrees, and the tree has the methods to announce and to claim one.
 tree_settings! {
     struct IdleWakeSettings {
         type IdleWake = IdleWake;
@@ -45,10 +46,11 @@ const NUM_FRAMES: u32 = 60;
 const NUM_FRAME_JOBS: u32 = 64;
 const NUM_BACKGROUND_JOBS_PER_FRAME: u32 = 4;
 
-/// The misses in a row before a worker gets ready to sleep. A wake costs far more than a few more tries.
+/// The misses in a row before a worker gets ready to sleep. A wake costs far more than a few more tries, which often
+/// bridge the gap between two adds.
 const NUM_MISSES_BEFORE_SLEEP: u32 = 32;
 
-/// A made-up machine where every four cores share a cache. Ask the operating system for the real layout.
+/// A made-up machine where every four cores share an L3 cache. Ask the operating system for the real layout.
 const NUM_SUBTREES_PER_CLUSTER: u32 = 4;
 
 /// Returns the subtrees of the cluster around a subtree.
@@ -68,7 +70,8 @@ enum JobKind<'jobs> {
     Background,
 }
 
-/// A unit of work, with its joblet first so that a pointer to one is a pointer to the other.
+/// A unit of work, with its joblet first so that a pointer to one is a pointer to the other. The alignment keeps two
+/// jobs off the same cache line, because different threads write to them.
 ///
 /// Threads share jobs by reference, so what changes is atomic. Relaxed is enough for that: the add and the removal
 /// of a job already order everything before the one ahead of everything after the other.
@@ -98,6 +101,13 @@ impl<'jobs> Job<'jobs> {
 }
 
 /// Where the worker of one subtree sleeps, on cache lines of its own.
+///
+/// The slots belong to the program: the tree only tracks what subtrees are idle. The two work together like this:
+///
+/// * A worker calls `announce_idle`, tries one last removal, and checks `contains`, which only reads. Then it either
+///   goes back to work with `cancel_idle`, or it sleeps here and calls that when it wakes.
+/// * A producer hands the mask that an add returned to `WorkerPool::notify`, which claims idle subtrees and leaves a
+///   token in the slot of each.
 #[repr(align(128))]
 struct SleepSlot {
     state: Mutex<SleepState>,
@@ -222,6 +232,7 @@ impl WorkerPool<'_> {
                     self.tree
                         .add(context, follow_up.joblet(), Priority::High.into())
                 };
+                // Wakes a worker nearby, if any subtree is idle.
                 self.notify(idle_mask, 1, context.subtree_index());
 
                 self.num_frame_jobs_run.fetch_add(1, Ordering::Relaxed);
@@ -244,6 +255,7 @@ impl WorkerPool<'_> {
 
     fn run_worker(&self, mut context: WorkContext<'_>, sleep_slot: &SleepSlot) {
         loop {
+            // Drain the tree. A miss does not mean that it is empty, so only several in a row count.
             let mut num_misses = 0;
 
             while num_misses < NUM_MISSES_BEFORE_SLEEP {
@@ -351,6 +363,7 @@ fn main() {
             let idle_mask = unsafe {
                 tree.add_batch(&mut render_context, &frame_joblets, Priority::High.into())
             };
+            // A batch returns one mask, which it reads after its last publish.
             pool.notify(idle_mask, NUM_FRAME_JOBS, num_workers);
 
             for job in background_jobs {
@@ -366,6 +379,7 @@ fn main() {
             }
         }
 
+        // The scope waits for the workers to end. The background jobs that they leave run below.
         pool.sleep_slots.iter().for_each(SleepSlot::stop);
     });
 
@@ -375,6 +389,7 @@ fn main() {
     // The workers are gone and may have left background jobs. Without other threads, a miss means that nothing is left.
     while pool.run_one(&mut render_context) {}
 
+    // The workers flushed their contexts when they ended. With this one, every free entry is back for the statistics.
     render_context.flush();
 
     let num_frame_jobs_run = pool.num_frame_jobs_run.load(Ordering::Relaxed);

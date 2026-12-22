@@ -8,8 +8,10 @@
 //! stacks onto first-in first-out drain lists, and pops from those. A count per subtree and priority goes up before a
 //! joblet becomes visible.
 //!
-//! The spilled masks above the counts are hints that only a thread with the claim clears. Unlike the work masks,
-//! writes to them may be guarded by a load, because a clear re-checks the count with a read-modify-write.
+//! The spilled masks above the counts are hints that only a thread with the claim clears. Unlike the work masks, writes
+//! to them may be guarded by a load, because a clear re-checks the count with a read-modify-write.
+//!
+//! See `spill_list.md` in `docs/details` of the C++ library.
 
 use core::ptr;
 
@@ -30,7 +32,10 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
     /// Returns true if any subtree may hold spilled joblets.
     ///
-    /// A hint: a stale answer costs an empty scan, or leaves the joblets to the next retry.
+    /// A hint: a stale answer costs an empty scan, or leaves the joblets to the next retry, which fits a best-effort
+    /// removal. The load is relaxed, because the claim and the exchange of the stack synchronize the drain itself.
+    ///
+    /// A tree of one subtree has no spilled masks, so it reads the counts of its subtree instead.
     #[inline(always)]
     pub(super) fn has_spilled_work(&self) -> bool {
         if Self::IS_SINGLE_SUBTREE {
@@ -47,7 +52,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
-    /// Takes the claim of the spill lists of a subtree, once.
+    /// Takes the claim of the spill lists of a subtree. It tries once: a thread that loses the claim moves on and never
+    /// blocks.
     #[inline(always)]
     fn try_claim_spill_lists(subtree: &Subtree<N>) -> bool {
         subtree
@@ -57,6 +63,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             .is_ok()
     }
 
+    /// Releases the claim, and publishes the writes to the drain lists to its next holder.
     #[inline(always)]
     fn release_spill_lists(subtree: &Subtree<N>) {
         subtree.spill.claim.store(UNCLAIMED, Release);
@@ -71,7 +78,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         priority: u32,
         num_joblets: u32,
     ) {
-        // Acquire pairs with the re-check of a clear, which makes the loads that guard the writes below sound.
+        // Acquire pairs with the re-check of a clear when this increment comes after it, which makes the loads that
+        // guard the writes below sound.
         let old_count = subtree
             .num_spilled(priority)
             .fetch_add(num_joblets, Acquire);
@@ -108,6 +116,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         );
     }
 
+    /// Returns the spilled mask of the root for one priority, or for any.
     #[inline(always)]
     fn top_spilled_mask(&self, spill_priority: u32) -> &AtomicU64 {
         if spill_priority == Self::ANY_SPILL_PRIORITY {
@@ -117,6 +126,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
+    /// Returns the spilled mask of a domain for one priority, or for any.
     #[inline(always)]
     fn domain_spilled_mask(&self, domain_index: u32, spill_priority: u32) -> &AtomicU64 {
         let domain = self.domain(domain_index);
@@ -149,7 +159,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
-    /// Restores both spilled bits after the re-check of a clear found joblets.
+    /// Restores both spilled bits after the re-check of a clear found joblets, and does not guard these writes with
+    /// loads.
     fn restore_spilled_domain_bit(&self, spill_priority: u32, subtree_index: u32) {
         let domain_index = self.domain_of(subtree_index);
 
@@ -166,6 +177,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         domain_mask.load(Relaxed) & (1 << self.local_of(subtree_index)) != 0
     }
 
+    /// Clears the spilled bit of a domain in the root, and restores it if the domain has spilled joblets again.
     fn clear_spilled_top_bit(&self, spill_priority: u32, domain_index: u32) {
         let top_mask = self.top_spilled_mask(spill_priority);
         let domain_bit = 1 << domain_index;
@@ -182,8 +194,9 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
-    /// Calls `visit` for the subtrees with spilled joblets in the domains of `domain_mask`, from
-    /// `start_subtree_index` up and then from the first one, until it returns a joblet.
+    /// Calls `visit` for the subtrees with spilled joblets in the domains of `domain_mask`, from `start_subtree_index`
+    /// up and then from the first one, until it returns a joblet. Clears the stale bits of the domains without spilled
+    /// joblets on the way.
     #[inline]
     fn visit_spilled_subtrees(
         &self,
@@ -275,6 +288,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
     /// Clears the spilled bit of a subtree for any priority, under the claim.
     fn clear_spilled_subtree_bit(&self, subtree: &Subtree<N>, subtree_index: u32) {
+        // The re-check of the counts is a read-modify-write here too.
         let has_spilled_joblets = || {
             (0..N as u32).any(|priority| subtree.num_spilled(priority).fetch_add(0, AcqRel) != 0)
         };
@@ -302,17 +316,20 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
-    /// Pushes a joblet onto the spill stack of a subtree.
+    /// Pushes a joblet onto the spill stack of a subtree, and then puts its stacks onto the drain lists if nobody holds
+    /// the claim.
     #[inline]
     fn spill_joblet(&self, joblet: *mut Joblet, priority: u32, subtree_index: u32) {
         let subtree = self.subtree(subtree_index);
         let spill_head = subtree.spill.head(priority);
 
+        // Count the joblet before it becomes visible, so that whoever sees it sees its count and its spilled bits too.
         self.increase_spilled_count(subtree, subtree_index, priority, 1);
 
         let address = S::Handle::joblet_of(joblet);
         let tag = S::Handle::tag_of(joblet);
 
+        // Link the joblet to its successor before the release of the exchange makes it visible.
         let mut head = spill_head.load(Relaxed);
 
         loop {
@@ -331,7 +348,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             }
         }
 
-        // Put the stacks in order while nobody else does.
+        // Put the stacks in order while nobody else does. This is best effort: the push above is all that has to
+        // happen.
         if !Self::try_claim_spill_lists(subtree) {
             return;
         }
@@ -384,18 +402,22 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     fn move_spilled_joblets_to_drain_list(subtree: &Subtree<N>, priority: u32) {
         let spill_head = subtree.spill.head(priority);
 
+        // Skip an empty stack. A stale null only leaves the stack to the next holder of the claim.
         if spill_head.load(Relaxed).is_null() {
             return;
         }
 
-        // Acquire joins the releases of all the producers.
+        // Acquire joins the release sequence of all the producers that pushed onto the stack.
         let newest = spill_head.swap(ptr::null_mut(), Acquire);
 
+        // Only producers write to the stack while we hold the claim, and they never write null.
         joblet_assert!(
             !newest.is_null(),
             "a spill stack cannot go empty under the claim"
         );
 
+        // Reverse the stack, which starts with the newest joblet. The accesses to the links are relaxed: the exchange
+        // above orders them, and the release of the claim publishes them.
         let mut oldest_first = ptr::null_mut();
         let mut remaining = newest;
 
@@ -414,6 +436,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             remaining = next;
         }
 
+        // The newest joblet is the tail of the batch.
         Self::append_to_drain_list(subtree, priority, oldest_first, newest);
     }
 
@@ -430,6 +453,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         // SAFETY: the claim serializes the accesses to the drain lists.
         let mut head = unsafe { drain_head.get() };
 
+        // The list is empty: fetch what the producers pushed since.
         if head.is_null() {
             Self::move_spilled_joblets_to_drain_list(subtree, priority);
 
@@ -438,6 +462,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
 
         if head.is_null() {
+            // There are no joblets at this priority: clear the spilled bit if it is stale.
             let is_bit_set = if Self::IS_SINGLE_SUBTREE {
                 false
             } else if Self::IS_MULTI_DOMAIN {
@@ -453,6 +478,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return ptr::null_mut();
         }
 
+        // The claim also orders the relaxed load of the link.
         // SAFETY: the joblets on the drain list are alive, and ours under the claim.
         let link = unsafe { (*head).spill_link() };
         let next = link.next::<S::Handle>();
@@ -461,6 +487,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         unsafe {
             drain_head.set(next);
 
+            // Clear the tail when the list runs empty, so that a later append does not write into a joblet that was
+            // returned.
             if next.is_null() {
                 subtree.spill.drain_tail(priority).set(ptr::null_mut());
             }
@@ -493,6 +521,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             }
         }
 
+        // There are no joblets at any priority: clear the spilled bit of the subtree if it is stale.
         if !Self::IS_SINGLE_SUBTREE && joblet.is_null() {
             let is_bit_set = if Self::IS_MULTI_DOMAIN {
                 self.test_spilled_domain_bit(Self::ANY_SPILL_PRIORITY, subtree_index)
@@ -510,7 +539,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         (joblet, popped_priority)
     }
 
-    /// Pops a spilled joblet from our own subtree, or else from any other, with its priority.
+    /// Pops a spilled joblet from our own subtree, or else from any other, with its priority. It releases the claim of
+    /// one subtree before it tries the next.
     #[inline]
     fn try_pop_spilled_joblet_anywhere(&self, subtree_index: u32) -> (*mut Joblet, u32) {
         if Self::IS_SINGLE_SUBTREE {
@@ -560,7 +590,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
     /// Takes a resident joblet of a subtree for an eviction, and returns its entry, or [`INVALID_INDEX`].
     ///
-    /// The entry stays reserved, so that the caller can use it for another joblet.
+    /// The entry stays reserved, so that the caller can use it for another joblet. The search starts from the mask of
+    /// the subtree and does not look at the root.
     #[inline]
     fn try_reserve_joblet_at_priority(&self, priority: u32, subtree_index: u32) -> u32 {
         let subtree = self.subtree(subtree_index);
@@ -579,6 +610,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
             while remaining_joblets != 0 {
                 let joblet_bit = remaining_joblets.isolate_lowest_one();
+                // Reserve one joblet, with acquire like a removal.
                 let old_leaf_mask = leaf.pending_work(priority).fetch_and(!joblet_bit, Acquire);
 
                 if likely(old_leaf_mask & joblet_bit != 0) {
@@ -592,6 +624,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 remaining_joblets = old_leaf_mask;
             }
 
+            // The leaf is empty: clear its bit before the next one.
             self.clear_work_masks(priority, subtree_index, leaf, leaf_bit);
 
             tried_leaves |= leaf_bit;
@@ -604,7 +637,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     /// Adds to a full tree: spills the least important joblet of our subtree and takes its entry, or spills this one.
     ///
     /// Only looks at our own subtree: removals follow the priorities across the whole tree anyway, and an eviction
-    /// elsewhere would fight over the leaves of another thread.
+    /// elsewhere would fight over the leaves of another thread without bringing this joblet forward.
     #[inline(never)]
     pub(super) fn evict_or_spill_joblet(
         &self,
@@ -612,6 +645,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         priority: u32,
         subtree_index: u32,
     ) -> AddResult<S> {
+        // From the lowest priority up, to displace the least important joblet.
         for evicted_priority in (priority + 1..N as u32).rev() {
             let entry_index = self.try_reserve_joblet_at_priority(evicted_priority, subtree_index);
 
@@ -619,6 +653,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 continue;
             }
 
+            // Spill the displaced joblet before its entry is overwritten and published.
             self.spill_joblet(
                 self.read_entry(entry_index),
                 evicted_priority,
@@ -634,13 +669,15 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return self.publish_entry_for_add(entry_index, joblet, priority);
         }
 
+        // Our subtree has nothing less important: spill the new joblet.
         self.spill_joblet(joblet, priority, subtree_index);
         self.finish_spilled_add()
     }
 
     /// Hands an entry that the caller owns to a spilled joblet, before anyone else can take it.
     ///
-    /// Returns false when no spilled joblet took it.
+    /// Returns false when no spilled joblet took it, for example because another thread holds the claim. The caller
+    /// then releases the entry itself.
     #[inline]
     pub(super) fn try_give_entry_to_spilled_joblet(
         &self,
@@ -657,7 +694,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         true
     }
 
-    /// The end of every removal that found no work. A function of its own so that a removal has no stack frame.
+    /// The end of every removal that found no work: jumps to the spill lists when they may hold some. A function of its
+    /// own so that a removal has no stack frame.
     #[inline(never)]
     pub(super) fn try_remove_spilled_joblet_on_miss(
         &self,
@@ -667,9 +705,12 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return ptr::null_mut();
         }
 
+        // Only this path reads the subtree of the context. This has to stay a jump.
         self.try_remove_spilled_joblet(Self::subtree_index_of_context(context))
     }
 
+    /// Removes a spilled joblet for a caller that found no resident work. Out of line, so that its caller has no stack
+    /// frame.
     #[inline(never)]
     fn try_remove_spilled_joblet(&self, subtree_index: u32) -> *mut Joblet {
         let (joblet, _) = self.try_pop_spilled_joblet_anywhere(subtree_index);
@@ -678,7 +719,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         joblet
     }
 
-    /// Pops the oldest spilled joblet of one priority of a subtree.
+    /// Pops the oldest spilled joblet of one priority of a subtree. The spilled bit for any priority stays as it is,
+    /// because the other priorities may still have joblets.
     fn try_pop_spilled_joblet_at_priority(&self, subtree_index: u32, priority: u32) -> *mut Joblet {
         let subtree = self.subtree(subtree_index);
 
@@ -707,6 +749,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 joblet = self.try_pop_spilled_joblet_at_priority(0, priority);
             }
         } else if Self::IS_MULTI_DOMAIN {
+            // Our own subtree counts whatever the mask is. The others need the bit of their domain.
             if self.test_spilled_domain_bit(priority, subtree_index) {
                 joblet = self.try_pop_spilled_joblet_at_priority(subtree_index, priority);
             }
@@ -752,12 +795,14 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     ) -> u32 {
         let subtree = self.subtree(subtree_index);
 
+        // Try once, and skip this subtree when another thread holds the claim.
         if !Self::try_claim_spill_lists(subtree) {
             return 0;
         }
 
         let target_priority = priority - 1;
 
+        // Put what the producers pushed at both priorities in order first.
         Self::move_spilled_joblets_to_drain_list(subtree, priority);
         Self::move_spilled_joblets_to_drain_list(subtree, target_priority);
 
@@ -774,6 +819,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             let mut link = unsafe { (*chain_tail).spill_link() };
             num_taken = 1;
 
+            // Take a chain of the oldest joblets, up to the budget.
             while !link.next::<S::Handle>().is_null() && num_taken < num_joblets {
                 chain_tail = link.next::<S::Handle>();
 
@@ -782,6 +828,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 num_taken += 1;
             }
 
+            // Unlink the chain from this priority, and terminate it.
             let next = link.next::<S::Handle>();
 
             // SAFETY: as above.
@@ -805,6 +852,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             Self::decrease_spilled_count(subtree, priority, num_taken);
         }
 
+        // Clear the spilled bit of this priority when it has no joblets left.
         // SAFETY: the claim serializes the accesses to the drain lists.
         if !Self::IS_SINGLE_SUBTREE && unsafe { drain_head.get() }.is_null() {
             self.clear_spilled_priority_bit(subtree, subtree_index, priority);

@@ -27,6 +27,9 @@ variant_tests! {
     spilled_joblet_comes_back_once_and_is_reusable,
 }
 
+/// A joblet has one state word. In a tree it marks the joblet as added, which catches a second add when the assert
+/// checks are on, and on a spill list it holds the link to the next joblet. This test verifies the second role: a
+/// spilled joblet must come back once, and remain reusable afterward.
 fn spilled_joblet_comes_back_once_and_is_reusable<S: TestSettings>() {
     let num_resident = TestTree::<S>::NUM_JOBLETS_PER_SUBTREE;
 
@@ -48,6 +51,8 @@ fn spilled_joblet_comes_back_once_and_is_reusable<S: TestSettings>() {
     assert_eq!(stats.num_spilled_joblets, 1);
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
+    // Count every removal, to verify that the walk of the spill list visits each node once, without a truncation or a
+    // cycle.
     let spilled_joblet = joblets.get(num_resident);
     let mut num_removed = 0;
     let mut num_spilled_joblet_removed = 0;

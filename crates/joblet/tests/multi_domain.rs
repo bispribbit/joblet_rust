@@ -4,7 +4,11 @@
 
 //! Port of `tests/sources/test_joblet_tree_multi_domain.cpp`.
 //!
-//! A tree with the topology [`MultiDomain`] has four levels: up to 64 domains with 1 to 64 subtrees each.
+//! A tree with the topology [`MultiDomain`] has four levels: up to 64 domains with 1 to 64 subtrees each. The tests
+//! cover the layouts, scans, borrowed entries and spills across domains, masks, boosts, tags and idle wakes. They also
+//! check that no removal misses work without a reason, one call at a time and under concurrent stress.
+//!
+//! Every test runs with the default settings and with the flipped ones, see `settings_and_flipped!`.
 //!
 //! Not ported: a context for an invalid tree and the domains of one, because the constructors return `None` instead,
 //! a null array of domain sizes, because a slice is never null, and the sizes of trees that cannot exist, because
@@ -132,11 +136,12 @@ type MultiContext<'tree, S> = ThreadContext<'tree, NUM_PRIORITIES, S>;
 const _: () = {
     type Tree = MultiTree<Multi>;
 
+    // The topology raises the limit from 64 subtrees to 4096.
     assert!(Tree::MAX_SUBTREES == 4096);
     assert!(size_of::<Tree>().is_multiple_of(Tree::BUFFER_ALIGNMENT));
     assert!(Tree::size_in(65) > Tree::size_in(64));
 
-    // Domains of the caller take at least the memory of the uniform ones.
+    // Domains of the caller take at least the memory of the uniform ones with as many subtrees.
     assert!(Tree::size_with_domains_in(&[48, 48]) == Tree::size_in(96));
     assert!(Tree::size_with_domains_in(&[1, 3, 4]) >= Tree::size_in(8));
 };
@@ -150,7 +155,8 @@ fn bind_all<S: MultiSettings>(tree: &MultiTree<S>) -> Vec<MultiContext<'_, S>> {
 
 /// Calls `remove` until it returned `num_joblets` joblets, or until it missed 16 times in a row.
 ///
-/// A removal is best effort: it misses when it finds the trace of work that is gone.
+/// A removal is best effort: it misses when it finds the trace of work that is gone, such as a stale bit after a
+/// deferred clear.
 fn remove_all<T>(num_joblets: u32, mut remove: impl FnMut() -> Option<T>) -> Vec<T> {
     (0..num_joblets)
         .map_while(|_| (0..16).find_map(|_| remove()))
@@ -202,6 +208,7 @@ fn lays_out_uniform_domains_of_64<S: MultiSettings>() {
         assert_layout(&tree, domain_sizes);
     }
 
+    // No tree has this many subtrees.
     for num_subtrees in [0, 4097] {
         assert!(MultiTree::<S>::new(num_subtrees).is_none());
         assert!(panics(|| {
@@ -218,6 +225,7 @@ fn lays_out_the_domains_of_the_caller<S: MultiSettings>() {
         assert_layout(&tree, domain_sizes);
     }
 
+    // An empty domain, one that is too large, and no domain at all.
     let invalid_layouts: [&[u32]; 3] = [&[2, 0, 3], &[65], &[]];
 
     for domain_sizes in invalid_layouts {
@@ -228,6 +236,7 @@ fn lays_out_the_domains_of_the_caller<S: MultiSettings>() {
 fn lays_out_up_to_64_domains<S: MultiSettings>() {
     assert!(MultiTree::<S>::with_domains(&[1; 65]).is_none());
 
+    // The largest layout: 64 domains of 64 subtrees.
     let tree = MultiTree::<S>::with_domains(&[64; 64]).unwrap();
     assert_eq!(tree.stats().num_subtrees, 4096);
     assert_eq!(tree.domain_index_of(4095), 63);
@@ -255,7 +264,7 @@ fn builds_in_the_buffer_of_the_caller<S: MultiSettings>() {
         assert_eq!(tree.try_remove(&mut context), Some(joblet));
     }
 
-    // Another tree in the same buffer.
+    // Another tree in the same buffer, with a uniform layout.
     let uniform_size = MultiTree::<S>::size_in(8);
     let tree = MultiTree::<S>::new_in(&mut buffer[..uniform_size], 8).unwrap();
     assert_layout(&tree, &[8]);
@@ -313,6 +322,7 @@ fn removes_in_priority_order_across_domains<S: MultiSettings>() {
         add(&tree, context, joblets.get(index), priority_of(index));
     }
 
+    // One context removes every joblet, and the priorities never get more important on the way.
     let removed = remove_all(joblets.len(), || tree.try_remove(&mut contexts[2]));
     assert_eq!(removed.len(), joblets.len() as usize);
     assert!(
@@ -330,7 +340,7 @@ fn borrows_free_entries_from_other_domains_before_it_spills<S: MultiSettings>() 
     let capacity = tree.capacity();
     let joblets = Joblets::new(capacity * 2);
 
-    // One context fills the whole tree: it borrows from its own domain first, and then from the other one.
+    // One context of domain 1 fills the whole tree: it borrows from its own domain first, and then from domain 0.
     let mut adder = MultiContext::with_subtree(&tree, 4);
 
     add_range(&tree, &mut adder, &joblets, 0..capacity, 1_u32);
@@ -340,6 +350,7 @@ fn borrows_free_entries_from_other_domains_before_it_spills<S: MultiSettings>() 
     assert_eq!(stats.num_spilled_joblets, 0);
     assert_eq!(stats.num_free_entries, 0);
 
+    // No free entry is left, so the rest spills.
     add_range(&tree, &mut adder, &joblets, capacity..joblets.len(), 1_u32);
 
     let stats = tree.stats();
@@ -352,7 +363,7 @@ fn borrows_free_entries_from_other_domains_before_it_spills<S: MultiSettings>() 
     assert_eq!(removed.len(), joblets.len() as usize);
     assert_empty(&tree, &mut contexts);
 
-    // Every entry has to be within reach again.
+    // Every entry has to be within reach again: a refill to the capacity must not spill.
     let [mut adder, mut taker] = contexts;
 
     add_range(&tree, &mut taker, &joblets, 0..capacity, 0_u32);
@@ -421,27 +432,30 @@ fn limits_a_masked_removal_to_the_domains_of_its_steal_mask<S: MultiSettings>() 
     add(&tree, &mut neighbour, neighbour_joblet, 1);
     add(&tree, &mut remote, remote_joblet, 1);
 
-    // Only the home subtree, then one domain, then the other one.
+    // Only the home subtree, which is empty, with a mask of 0. Then domain 0, which reaches the neighbor but not the
+    // remote subtree, and then domain 1.
     assert_eq!(take(&mut taker, 0), None);
     assert_eq!(take(&mut taker, 1 << 0), Some(neighbour_joblet));
     assert_eq!(take(&mut taker, 1 << 0), None);
     assert_eq!(take(&mut taker, 1 << 1), Some(remote_joblet));
     assert_eq!(take(&mut taker, all_domains_mask), None);
 
-    // The order of the priorities wins over the mask: less important work at home does not go first.
+    // The order of the priorities wins over the mask: less important work at home does not go first. The own joblet has
+    // priority 2, so the call takes priority 1 from domain 1 before it, although the mask leaves that domain out.
     add(&tree, &mut taker, own_joblet, 2);
     add(&tree, &mut remote, remote_joblet, 1);
 
     assert_eq!(take(&mut taker, 0), Some(remote_joblet));
     assert_eq!(take(&mut taker, 0), Some(own_joblet));
 
-    // Without such work the mask holds. The miss clears the bit that the own joblet may have left.
+    // Without such work the mask holds, and the work of domain 1 stays. The miss clears the bit at priority 2 that the
+    // own joblet may have left, because the clear of a leaf is deferred.
     assert_eq!(tree.try_remove(&mut taker), None);
     add(&tree, &mut remote, remote_joblet, 1);
     assert_eq!(take(&mut taker, 1 << 0), None);
     assert_eq!(take(&mut taker, all_domains_mask), Some(remote_joblet));
 
-    // The priority mask works as in a tree without domains.
+    // The priority mask works as in a tree without domains: it leaves out the priorities whose bit is 0.
     add(&tree, &mut neighbour, neighbour_joblet, 1);
     assert_eq!(
         tree.try_remove_masked(&mut taker, 1 << 2, all_domains_mask),
@@ -468,8 +482,8 @@ fn takes_spilled_work_in_a_masked_removal<S: MultiSettings>() {
         .len() as u32
     };
 
-    // The spilled joblets are in domain 1. Domain 0 alone gives its residents, and the spilled joblets that get their
-    // entries. The residents of domain 1 stay.
+    // The spill lists belong to the subtree of the adder, in domain 1. Domain 0 alone gives its residents, and the
+    // spilled joblets that get their entries. The residents of domain 1 stay.
     let num_entries_per_domain = 2 * MultiTree::<S>::NUM_JOBLETS_PER_SUBTREE;
     let num_removed = take_all(joblets.len(), 1 << 0);
     assert!(num_removed >= num_entries_per_domain);
@@ -511,9 +525,10 @@ fn raises_resident_and_spilled_joblets_with_boost_n<S: MultiSettings>() {
     let mut contexts = bind_all(&tree);
     let mut boost_context = BoostContext::new(&tree);
 
-    // A boost only raises work that waits behind more important work.
+    // A boost only raises work that waits behind more important work, so one joblet at priority 0 stays in the tree.
     add(&tree, &mut contexts[0], urgent, 0);
 
+    // Twice the capacity at priority 3 over all subtrees, so that half of it spills.
     for index in 0..num_low {
         let context = &mut contexts[(index % 5) as usize];
         add(&tree, context, joblets.get(index), 3);
@@ -544,6 +559,7 @@ fn raises_resident_and_spilled_joblets_with_boost_n<S: MultiSettings>() {
 }
 
 fn walks_spilled_boost_cursor_across_domains_in_subtree_order<S: MultiSettings>() {
+    // Domain 0 has the subtree 0, domain 1 the subtrees 1 to 3, and domain 2 the subtrees 4 to 7.
     // The subtrees where the joblets spill: 1 and 2 in domain 1, and 5 in domain 2. Domain 0 has none.
     const SPILLED_OWNERS: [u32; 6] = [1, 1, 2, 2, 5, 5];
 
@@ -566,7 +582,7 @@ fn walks_spilled_boost_cursor_across_domains_in_subtree_order<S: MultiSettings>(
     }
     assert_eq!(tree.stats().num_spilled_joblets, 6);
 
-    // One joblet each from the subtrees 1, 2 and 5, and then from 1 again.
+    // One joblet each from the subtrees 1, 2 and 5, and then the cursor wraps around to 1 again.
     for _ in 0..4 {
         assert_eq!(tree.boost_n(&mut boost_context, 1), 1);
     }
@@ -584,6 +600,7 @@ fn walks_spilled_boost_cursor_across_domains_in_subtree_order<S: MultiSettings>(
     };
     assert_eq!(take_all(capacity, 1 << 0).len(), capacity as usize);
 
+    // Two boosted joblets of subtree 1, and one each of the subtrees 2 and 5.
     let mut boosted_owners: Vec<_> = take_all(4, 1 << 1)
         .into_iter()
         .map(|joblet| SPILLED_OWNERS[(joblets.index_of(joblet) - capacity) as usize])
@@ -591,6 +608,7 @@ fn walks_spilled_boost_cursor_across_domains_in_subtree_order<S: MultiSettings>(
     boosted_owners.sort_unstable();
     assert_eq!(boosted_owners, [1, 1, 2, 5]);
 
+    // The two that no boost raised.
     let removed = remove_all(2, || tree.try_remove(&mut contexts[0]));
     assert_eq!(removed.len(), 2);
 
@@ -608,7 +626,8 @@ fn serves_a_starved_priority_from_another_domain<S: MultiSettings>() {
     let mut urgent_adder = MultiContext::with_subtree(&tree, 1);
     let mut starved_adder = MultiContext::with_subtree(&tree, 3);
 
-    // Priority 1 in the domain of the taker, and priority 3, which every fourth removal serves, in the other one.
+    // Priority 1 in the domain of the taker, and priority 3 in the other one. `STARVED_REMOVAL_PERIOD` is 4, so every
+    // fourth removal serves priority 3.
     for index in 0..joblets.len() {
         let (adder, priority) = if index < NUM_URGENT {
             (&mut urgent_adder, 1)
@@ -671,10 +690,12 @@ where
 
     let claim = |idle_mask| tree.claim_idle_worker(idle_mask, 0, u64::MAX);
 
+    // No worker is idle, so the add returns an empty mask.
     assert_eq!(add(&tree, &mut producer, joblet, 0), IdleMask(0));
     assert_eq!(tree.try_remove(&mut producer), Some(joblet));
 
-    // The mask holds the domain of the worker, and the claim returns its subtree, once.
+    // The mask holds the domain of the worker, and the claim returns its subtree, once: it clears the bit of the
+    // worker.
     tree.announce_idle(&far_worker);
     assert_eq!(tree.try_remove(&mut far_worker), None);
 
@@ -684,7 +705,7 @@ where
     assert_eq!(claim(idle_mask), None);
     assert_eq!(tree.try_remove(&mut far_worker), Some(joblet));
 
-    // The preferred domain goes first, and then any other one.
+    // With idle workers in both domains, the preferred domain goes first, and then any other one.
     tree.announce_idle(&near_worker);
     tree.announce_idle(&far_worker);
 
@@ -695,7 +716,8 @@ where
     assert_eq!(claim(idle_mask), None);
     assert_eq!(tree.try_remove(&mut near_worker), Some(joblet));
 
-    // A domain that is not eligible stays idle, even when it is preferred.
+    // The last mask restricts the claim to eligible domains. A domain that is not eligible stays idle, even when it is
+    // preferred.
     tree.announce_idle(&near_worker);
     tree.announce_idle(&far_worker);
 
@@ -707,7 +729,7 @@ where
     assert_eq!(claim(idle_mask), None);
     assert_eq!(tree.try_remove(&mut near_worker), Some(joblet));
 
-    // A cancel leaves the bit of the domain, and the next claim clears it.
+    // A cancel leaves the bit of the domain at the top, and the next claim, which finds the domain empty, clears it.
     tree.announce_idle(&far_worker);
     assert!(tree.cancel_idle(&far_worker));
     assert!(!tree.cancel_idle(&far_worker));
@@ -716,9 +738,11 @@ where
     assert_eq!(tree.idle_mask(), IdleMask(0));
 }
 
-/// A removal that overlaps no other call must find a joblet whenever there is one.
+/// A removal that overlaps no other call must find a joblet whenever there is one, as in the test of the same name in
+/// `park.rs`.
 ///
-/// The contexts leave stale bits behind in the home domain, so the walk has to look at every set bit of the top.
+/// The deferred clears of the contexts leave stale bits behind in the home domain, so the walk has to look at every set
+/// bit of the top.
 fn misses_no_work_when_no_other_call_runs<S: MultiSettings>() {
     const NUM_CONTEXTS: u32 = 7;
     const NUM_STEPS: u32 = 200_000;
@@ -853,7 +877,8 @@ impl<S: MultiSettings> Stress<'_, S> {
     }
 }
 
-/// Lets threads add and remove past the capacity of the tree, and checks that neither work nor a free entry got lost.
+/// Lets threads add and remove past the capacity of the tree, so that cascades and clears race across domains. Checks
+/// that every joblet comes back once, that no thread gets stuck while there is work, and that no free entry got lost.
 ///
 /// Thread N binds to the subtree 2 * N, modulo their number. With as many threads as subtrees or fewer, and an even
 /// number of subtrees, two threads race on every even subtree, and nobody owns the odd ones: no drain of a home subtree
@@ -897,6 +922,7 @@ fn check_concurrent_adds_and_removals_strand_nothing<S: MultiSettings>(
             .collect::<Vec<_>>()
     });
 
+    // Fails in the first round that got stuck, rather than after the timeouts of all the others.
     assert!(
         !stress.is_stuck.into_inner(),
         "work is left that nobody finds"

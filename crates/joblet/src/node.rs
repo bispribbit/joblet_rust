@@ -5,7 +5,7 @@
 //! The nodes of the tree.
 //!
 //! Every node is aligned and padded to [`FALSE_SHARING_SIZE`](crate::FALSE_SHARING_SIZE): a steal from another
-//! thread must not invalidate the masks of a neighbor.
+//! thread must not invalidate the masks of a neighbor. Do not pack them tighter.
 
 use core::ops::Deref;
 use core::ptr;
@@ -41,13 +41,14 @@ fn zeroed_masks<const N: usize>() -> [AtomicU64; N] {
     core::array::from_fn(|_| AtomicU64::new(0))
 }
 
-/// A leaf: one bit per entry.
+/// A leaf: one bit per entry. A subtree has `NUM_LEAF_NODES_PER_SUBTREE` of them.
 #[repr(C)]
 pub struct LeafMasks<const N: usize> {
     /// The entries that hold a joblet, per priority.
     pending_work: [AtomicU64; N],
 
-    /// The entries that are free. It shares the line of the work masks because both change together.
+    /// The entries that are free, whatever the priority. It shares the line of the work masks because both change
+    /// together.
     pub(crate) free_joblets: AtomicU64,
 }
 
@@ -73,33 +74,45 @@ pub struct SubtreeMasks<const N: usize> {
     /// The leaves that may hold a joblet, per priority.
     pending_work: [AtomicU64; N],
 
-    /// The leaves that may hold a free entry.
+    /// The leaves that may hold a free entry. It shares the line of the work masks because both change rarely.
     pub(crate) free_leaves: AtomicU64,
 }
 
 /// The joblets that found no free entry. They sit on their own lines so that they never dirty the masks.
+///
+/// The lists are intrusive: the state word of each joblet links it to the next one.
 #[repr(C)]
 pub struct SpillLists<const N: usize> {
-    /// Lock-free stacks of the joblets that producers push.
+    /// Lock-free stacks of the joblets that producers push, with a loop on a compare-and-swap, so that a thread that
+    /// stalls never blocks a priority. Null when empty.
     head: [AtomicPtr<Joblet>; N],
 
-    /// First-in first-out lists that the holder of the claim moves the stacks to.
+    /// First-in first-out lists, oldest first, that the holder of the claim moves the stacks to: it takes a whole stack
+    /// with one exchange, reverses it, and appends it here.
+    ///
+    /// These are not atomic, because the claim serializes every access: an acquire takes it and a release returns it.
     drain_head: [Slot<*mut Joblet>; N],
 
-    /// The last joblet of each drain list. It is null when the list is empty, so that an append never writes into a
-    /// joblet that was already returned.
+    /// The last joblet of each drain list, which makes an append constant in time. It is null when the list is empty,
+    /// so that an append never writes into a joblet that was already returned.
     drain_tail: [Slot<*mut Joblet>; N],
 
     /// Serializes the drain lists: 0 when unclaimed. A thread that loses it moves on and never blocks.
+    ///
+    /// Without it, a thread could read the successor from a joblet that another thread already returned and destroyed.
     pub(crate) claim: AtomicU32,
 
-    /// The joblets in the stack and the drain list of each priority.
+    /// The joblets in the stack and the drain list of each priority. The counts are here rather than in the tree so
+    /// that the writes of an overflow stay on the spill lines of this subtree.
     num_spilled: [AtomicU32; N],
 
+    /// The evictions in this subtree. They share the spill lines because every eviction spills.
     #[cfg(feature = "eviction_stats")]
     pub(crate) num_evictions: AtomicU64,
 }
 
+/// The counters of a subtree behind `CascadeStats`. They are on a line of their own, so that they never dirty the lines
+/// of the masks, and absent without the feature.
 #[cfg(feature = "cascade_stats")]
 #[repr(C)]
 #[expect(clippy::struct_field_names, reason = "the names of the C++ library")]
@@ -110,7 +123,9 @@ pub struct CascadeCounters {
     pub(crate) num_clear_to_root: AtomicU64,
 }
 
-/// A subtree, the home of one thread or more.
+/// A subtree, the home of one thread or more. A tree typically has one per thread.
+///
+/// The work masks and the mask of the free leaves have the first line. The spill lists follow on their own lines.
 #[repr(C)]
 pub struct Subtree<const N: usize> {
     masks: CacheLine<SubtreeMasks<N>>,
@@ -181,20 +196,30 @@ impl<const N: usize> SpillLists<N> {
 /// The subtrees that may hold spilled joblets, at any priority and per priority, on one line.
 #[repr(C)]
 pub struct SpilledMasks<const N: usize> {
+    /// Every successful removal reads this one, so it sits on another line than the work masks of the root.
+    ///
+    /// A mask rather than a counter: in a full tree its bits stay set, and the line does not bounce between the
+    /// threads.
     pub(crate) any_priority: AtomicU64,
+
+    /// The queries and the boosts read these.
     by_priority: [AtomicU64; N],
 }
 
 /// The masks of the root, with one bit per subtree, or per domain in a tree of several domains.
 ///
-/// A domain has the same masks, with one bit per subtree of that domain.
+/// A domain has the same masks, with one bit per subtree of that domain. A tree of one subtree has none: there, the
+/// masks of the subtree are the top level.
 #[repr(C)]
 pub struct ParentMasks<const N: usize> {
-    /// The children that may hold a joblet, one line per priority.
+    /// The children that may hold a joblet, one line per priority, so that the priorities do not share lines.
     pending_work: [CacheLine<AtomicU64>; N],
     spilled: CacheLine<SpilledMasks<N>>,
 
-    /// The children that may hold a free entry.
+    /// The children that may hold a free entry, which the borrows read.
+    ///
+    /// It is only written when a child goes from full to not full or back, so a tree with room to spare never dirties
+    /// this line.
     free: CacheLine<AtomicU64>,
 
     /// The children with an idle worker, unused without idle wakes.

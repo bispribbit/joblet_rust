@@ -4,8 +4,9 @@
 
 //! Port of `tests/sources/test_joblet_tree_spill.cpp`.
 //!
-//! These tests add work past the capacity of a tree, where an add has to evict less important work or to park a joblet
-//! on a spill list. The eviction counts are checked with the feature `eviction_stats`, as in the C++ library.
+//! The tests of `allocation.rs` stop at the last free entry. These tests add work past the capacity of a tree, where an
+//! add has to evict less important work or to park a joblet on a spill list. The eviction counts are checked with the
+//! feature `eviction_stats`, as in the C++ library.
 
 #![expect(
     clippy::tests_outside_test_module,
@@ -72,12 +73,18 @@ fn spills_and_recovers_single_threaded<S: TestSettings>() {
     let stats = tree.stats();
     assert_eq!(stats.num_subtrees, 1);
     assert_eq!(stats.num_joblets[Priority::Normal as usize], num_joblets);
+    // Every entry holds a joblet, and the spilled ones hold none, so the accounted entries are still the capacity of
+    // the tree.
     assert_full(&tree, NUM_SPILLED);
     assert_num_evictions(&tree, 0);
 
+    // Every joblet comes back once, whether it spilled or not. In any order, which is not promised for spilled joblets:
+    // `spill_order.rs` checks the one within a priority.
     assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..num_joblets);
 
-    // A removal hands its entry to a spilled joblet. If that lost the entry, only the free entries would tell.
+    // A removal hands its entry straight to a spilled joblet, rather than releasing it. If that lost the entry, the
+    // counts of the joblets would still match, and only the free entries would tell. The flush returns the entries that
+    // the drain left in the cache of the context, which count neither as free nor as taken.
     assert_empty(&tree, [&mut context]);
 
     // A lost entry makes this spill early, and a duplicate one overwrites a resident joblet.
@@ -104,6 +111,8 @@ fn evicts_lower_priority_work_when_full<S: TestSettings>() {
     let tree = TestTree::<S>::new(1).unwrap();
     let mut context = TestContext::new(&tree);
 
+    // Low work fills the tree, so that the realtime joblet has to evict a resident one: it takes an entry, and a low
+    // joblet moves to the spill list.
     add_range(
         &tree,
         &mut context,
@@ -121,6 +130,7 @@ fn evicts_lower_priority_work_when_full<S: TestSettings>() {
     // The counts above also match when the realtime joblet itself spilled.
     assert_num_evictions(&tree, 1);
 
+    // The realtime joblet comes back first.
     let removed = drain(&tree, &mut context, &joblets);
     assert_eq!(removed.first(), Some(&num_resident));
     assert_each_removed_once(removed, 0..num_resident + 1);
@@ -141,14 +151,15 @@ fn evicts_lower_priority_work_when_full<S: TestSettings>() {
     assert_eq!(stats.num_joblets[Priority::Realtime as usize], num_resident);
     assert_eq!(stats.num_joblets[Priority::Low as usize], 1);
 
-    // The count covers the life of the tree.
+    // The low joblet spilled without an eviction. The count covers the life of the tree, so it stays at 1.
     assert_num_evictions(&tree, 1);
 
-    // The first removal gives the late joblet an entry, but at its own priority.
+    // The first removal gives the late joblet an entry, but at its own priority, so it comes back last.
     let removed = drain(&tree, &mut context, &joblets);
     assert_eq!(removed.last(), Some(&num_resident));
     assert_each_removed_once(removed, 0..num_resident + 1);
 
+    // A new tree starts at 0.
     assert_num_evictions(&TestTree::<S>::new(1).unwrap(), 0);
 }
 
@@ -163,13 +174,15 @@ fn spill_list_integrity_multi_threaded<S: TestSettings>() {
     let num_adds_per_thread = num_resident * 2 / NUM_THREADS;
     let num_joblets = NUM_THREADS * num_adds_per_thread;
 
+    // Repeated, because a race may not show in every run.
     for _ in 0..NUM_ITERATIONS {
         let joblets = Joblets::new(num_joblets);
         let refill = Joblets::new(num_resident);
         let tree = TestTree::<S>::new(1).unwrap();
         let mut main_context = TestContext::new(&tree);
 
-        // Fill first and drain later: with removals in between the tree would never be full.
+        // Fill first and drain later: with removals in between the tree would never be full, and nothing would spill or
+        // contend for the claim.
         std::thread::scope(|scope| {
             for thread_index in 0..NUM_THREADS {
                 let (tree, joblets) = (&tree, &joblets);
@@ -185,7 +198,8 @@ fn spill_list_integrity_multi_threaded<S: TestSettings>() {
             }
         });
 
-        // The threads returned their cached entries when they ended. As many joblets more are on the spill lists.
+        // No joblet gets lost when the tree overflows. The threads returned their cached entries when they ended. Those
+        // stay free, and as many joblets more are on the spill lists.
         let stats = tree.stats();
         assert_eq!(stats.num_total_joblets, num_joblets);
         assert!(stats.num_free_entries <= NUM_THREADS * TestTree::<S>::NUM_CACHED_FREE_ENTRIES);
@@ -219,6 +233,7 @@ fn spill_list_integrity_multi_threaded<S: TestSettings>() {
                 .collect::<Vec<_>>()
         });
 
+        // The workers are done, so this thread takes what they left.
         removed.extend(drain(&tree, &mut main_context, &joblets));
         assert_each_removed_once(removed, 0..num_joblets);
 
@@ -226,7 +241,8 @@ fn spill_list_integrity_multi_threaded<S: TestSettings>() {
         assert_eq!(stats.num_total_joblets, 0);
         assert_eq!(stats.num_spilled_joblets, 0);
 
-        // An entry that got lost on the way to a spilled joblet makes this spill early.
+        // An entry that got lost on the way to a spilled joblet does not show in the counts above, but makes this spill
+        // early.
         main_context.flush();
         add_range(
             &tree,
@@ -290,6 +306,8 @@ fn drain_in_order_and_refill<S: TestSettings>(
     drain(tree, &mut contexts[0], joblets);
 }
 
+/// With one subtree, no removal has to look for spilled work in another one, or hands its entry to a joblet of another
+/// one. Here each of three subtrees has one priority, so that the drain through the realtime one has to do both.
 fn spills_and_evicts_across_subtrees<S: TestSettings>() {
     const NUM_SUBTREES: u32 = 3;
     const NUM_EVICTING_ADDS: u32 = 64;
@@ -305,12 +323,15 @@ fn spills_and_evicts_across_subtrees<S: TestSettings>() {
 
     let joblets = Joblets::new(num_joblets);
     let tree = TestTree::<S>::new(NUM_SUBTREES).unwrap();
+    // Contexts bind in the order of their creation, so to the subtrees 0, 1 and 2.
     let mut contexts: Vec<_> = (0..NUM_SUBTREES).map(|_| TestContext::new(&tree)).collect();
 
     assert_eq!(tree.stats().num_subtrees, NUM_SUBTREES);
+    // Each context fills its own subtree exactly, so that no add borrows an entry and every subtree holds one priority.
     fill_subtrees(&tree, &mut contexts, &joblets, &PRIORITIES);
 
-    // An add evicts in its own subtree only: these displace normal work, although the low one is less important.
+    // An add evicts in its own subtree only: these find no entry to borrow, and displace normal work of subtree 1 onto
+    // its spill list, although the low work of subtree 2 is less important.
     let evicting_adds = NUM_SUBTREES * num_resident..num_joblets;
     add_range(
         &tree,
@@ -320,6 +341,7 @@ fn spills_and_evicts_across_subtrees<S: TestSettings>() {
         Priority::High,
     );
 
+    // The tree stays full. A spilled joblet counts at its own priority, like a resident one.
     assert_full(&tree, NUM_EVICTING_ADDS);
     assert_eq!(
         tree.stats().num_joblets,
@@ -327,10 +349,13 @@ fn spills_and_evicts_across_subtrees<S: TestSettings>() {
     );
     assert_num_evictions(&tree, NUM_EVICTING_ADDS.into());
 
-    // Subtree 0 has no spilled joblets, so its context has to find the ones of subtree 1.
+    // Subtree 0 has no spilled joblets, so its context has to find the ones of subtree 1, or they are stranded. They
+    // come back with the other normal work.
     drain_in_order_and_refill(&tree, &mut contexts, &joblets, &PRIORITIES);
 }
 
+/// An eviction only displaces work in the subtree of the context that adds. `docs/details/spill_list.md` of the C++
+/// library explains why.
 fn spills_rather_than_evicting_across_subtrees<S: TestSettings>() {
     const NUM_SUBTREES: u32 = 2;
     const NUM_SPILLING_ADDS: u32 = 64;
@@ -343,9 +368,11 @@ fn spills_rather_than_evicting_across_subtrees<S: TestSettings>() {
     let tree = TestTree::<S>::new(NUM_SUBTREES).unwrap();
     let mut contexts: Vec<_> = (0..NUM_SUBTREES).map(|_| TestContext::new(&tree)).collect();
 
+    // Subtree 0 gets only high work, and subtree 1 only low work.
     fill_subtrees(&tree, &mut contexts, &joblets, &PRIORITIES);
 
-    // Subtree 0 holds nothing less important, and the low work of subtree 1 is out of reach.
+    // Subtree 0 has no free entry and holds nothing less important, and the low work of subtree 1 is out of reach. So
+    // these have to spill.
     let spilling_adds = NUM_SUBTREES * num_resident..num_joblets;
     add_range(
         &tree,
@@ -361,8 +388,11 @@ fn spills_rather_than_evicting_across_subtrees<S: TestSettings>() {
         [0, num_resident, NUM_SPILLING_ADDS, num_resident]
     );
 
-    // Only this tells a spill from an eviction in subtree 1.
+    // Only this tells a spill from an eviction in subtree 1: all other counts and the order of the removals are the
+    // same.
     assert_num_evictions(&tree, 0);
 
+    // Each removal hands its entry to a spilled normal joblet at its own priority, so these come back before the low
+    // ones.
     drain_in_order_and_refill(&tree, &mut contexts, &joblets, &PRIORITIES);
 }

@@ -7,6 +7,9 @@
 //! The free masks follow the rule of the work masks: a clear re-checks and restores. A leaf bit is only cleared when a
 //! scan finds the leaf full, and a subtree bit only when a borrow finds the subtree full, because a population that
 //! sits on a boundary would otherwise write the parents on every add and removal.
+//!
+//! See `free_mask_invariant.md`, `free_entry_cache.md` and `reservation_memory_order.md` in `docs/details` of the C++
+//! library.
 
 use super::{INVALID_INDEX, Tree, fetch_set_owned_bits};
 use crate::bits::{lane_and_above_mask, scan_bit_from, scan_bits_from};
@@ -16,7 +19,9 @@ use crate::sync::{AcqRel, Acquire, Relaxed, Release, likely, unlikely};
 use crate::thread_context::{NO_CACHED_LEAF, ThreadContext};
 
 impl<const N: usize, S: TreeSettings> Tree<N, S> {
-    /// Clears the free bit of a full leaf in its subtree.
+    /// Clears the free bit of a full leaf in its subtree, and checks the leaf again.
+    ///
+    /// It never goes on to the bits above: only the scan of a borrow clears those.
     #[inline]
     pub(super) fn clear_free_leaf_mask(&self, subtree_index: u32, leaf: &Leaf<N>, leaf_bit: u64) {
         let subtree = self.subtree(subtree_index);
@@ -25,8 +30,11 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return; // Another thread cleared it.
         }
 
+        // `AcqRel` orders this in the modification order of the mask with the release of `publish_free_leaf`: the check
+        // below then sees the write to the free mask of the leaf that came before such a publish.
         subtree.free_leaves().fetch_and(!leaf_bit, AcqRel);
 
+        // Restore the bit if an entry was freed during the clear.
         if unlikely(leaf.free_joblets.load(Acquire) != 0) {
             // The clear may have emptied the mask, so the restore cascades like any publish.
             self.publish_free_leaf(subtree, subtree_index, leaf_bit);
@@ -34,6 +42,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     }
 
     /// Sets the free bit of a leaf in its subtree, and the bits above when the subtree had none.
+    ///
+    /// No load guards these writes. The test of the old mask is sound because our own read-modify-write returned it.
     #[inline]
     pub(super) fn publish_free_leaf(
         &self,
@@ -52,6 +62,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
+    /// Sets the free bit of a subtree in its domain, and the one of the domain in the root when the domain had none.
     #[inline]
     fn publish_domain_free_bit(&self, subtree_index: u32) {
         let domain_index = self.domain_of(subtree_index);
@@ -66,7 +77,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
-    /// Clears the free bit of a domain in the root.
+    /// Clears the free bit of a domain in the root, and restores it if a subtree of the domain has a free entry again.
     #[inline]
     fn clear_free_top_mask(&self, domain_index: u32) {
         let domain_bit = 1 << domain_index;
@@ -78,7 +89,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
-    /// Clears the free bit of a full subtree in the root, or in its domain.
+    /// Clears the free bit of a full subtree in the root, or in its domain, and restores it if a leaf has a free entry
+    /// again.
     #[inline]
     fn clear_free_subtree_mask(&self, subtree_index: u32) {
         let subtree = self.subtree(subtree_index);
@@ -92,11 +104,13 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 .free()
                 .fetch_and(!local_bit, AcqRel);
 
+            // A leaf became free in the meantime: restore our bit, and the one of the domain if ours was the only one.
             if unlikely(subtree.free_leaves().load(Acquire) != 0) {
                 self.publish_domain_free_bit(subtree_index);
                 return;
             }
 
+            // This was the last subtree of the domain with free entries.
             if old_free_subtrees & !local_bit == 0 {
                 self.clear_free_top_mask(domain_index);
             }
@@ -130,26 +144,37 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.root().free().load(Relaxed) & !(1 << subtree_index) != 0
     }
 
-    /// Takes one free entry of a leaf and returns its index in the leaf.
+    /// Takes one free entry of a leaf and returns its index in the leaf, or `None` when the leaf is full.
+    ///
+    /// It leaves the free bit of the leaf set when it takes the last entry: a population near the boundary of a leaf
+    /// would otherwise clear and restore the line of the subtree on every pair of add and removal. Callers clear the
+    /// bit when a scan finds the leaf full.
     #[inline(always)]
     fn try_reserve_free_entry(leaf: &Leaf<N>, joblet_lane_mask: u64) -> Option<u32> {
         let mut free_joblets = leaf.free_joblets.load(Acquire);
 
         while likely(free_joblets != 0) {
             let joblet_bit = scan_bit_from(free_joblets, joblet_lane_mask);
+            // Clear one free bit. Acquire is enough: it pairs with the release of the previous owner of the entry, and
+            // no reader needs a release from a reservation.
             let old_free_joblets = leaf.free_joblets.fetch_and(!joblet_bit, Acquire);
 
             if likely(old_free_joblets & joblet_bit != 0) {
                 return Some(joblet_bit.trailing_zeros());
             }
 
+            // Another thread won this entry: try again with the mask that the operation returned.
             free_joblets = old_free_joblets;
         }
 
         None
     }
 
-    /// Takes up to `num_wanted` free entries of a leaf, and returns them as a mask.
+    /// Takes up to `num_wanted` free entries of a leaf in as few read-modify-writes as possible, and returns them as a
+    /// mask.
+    ///
+    /// Under contention it keeps the entries that it won, and tries again for the others. It leaves the free bit of the
+    /// leaf set when it takes the last entry: callers clear it, see [`Self::try_reserve_free_entry`].
     #[inline]
     pub(super) fn try_reserve_free_entries(
         leaf: &Leaf<N>,
@@ -161,18 +186,21 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
         while free_joblets != 0 && num_wanted != 0 {
             let wanted_mask = scan_bits_from(free_joblets, joblet_lane_mask, num_wanted);
+            // Reserve the run, with acquire like a single entry.
             let old_free_joblets = leaf.free_joblets.fetch_and(!wanted_mask, Acquire);
             let won_mask = old_free_joblets & wanted_mask;
 
             reserved_mask |= won_mask;
             num_wanted -= won_mask.count_ones();
+            // Leave out the entries that we won, and the ones that we lost.
             free_joblets = old_free_joblets & !wanted_mask;
         }
 
         reserved_mask
     }
 
-    /// Takes one free entry of a subtree, from any leaf outside `tried_leaves`.
+    /// Takes one free entry of a subtree, from any leaf outside `tried_leaves`. Clears the stale bits of the full
+    /// leaves on the way.
     #[inline(always)]
     fn try_allocate_entry_by_scan(
         &self,
@@ -196,6 +224,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 return Some(leaf_index * S::NUM_JOBLETS_PER_LEAF_NODE + joblet_index);
             }
 
+            // The leaf is full: clear its bit, so that later scans skip it.
             self.clear_free_leaf_mask(subtree_index, leaf, leaf_bit);
 
             tried_leaves |= leaf_bit;
@@ -205,9 +234,11 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         None
     }
 
-    /// Takes up to `num_wanted` free entries of one leaf of a subtree, outside `tried_leaves`, which it adds to.
+    /// Takes up to `num_wanted` free entries of one leaf of a subtree, outside `tried_leaves`, which it adds to, so
+    /// that a batch does not look at a full leaf twice.
     ///
-    /// Returns the leaf and the entries, 0 when the subtree is full.
+    /// Returns the leaf and the entries, 0 when the subtree is full. Clears the stale bits of the full leaves on the
+    /// way.
     #[inline]
     pub(super) fn try_reserve_free_entries_by_scan(
         &self,
@@ -233,6 +264,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 return (leaf_index, reserved_mask);
             }
 
+            // The leaf is full: clear its bit, so that later scans skip it.
             self.clear_free_leaf_mask(subtree_index, leaf, leaf_bit);
 
             *tried_leaves |= leaf_bit;
@@ -243,6 +275,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     }
 
     /// Takes one free entry of a subtree, from the leaf of the hint if it can.
+    ///
+    /// It probes that leaf directly, which saves a load of the mask of the subtree on the common path.
     #[inline(always)]
     pub(super) fn try_allocate_entry(
         &self,
@@ -259,6 +293,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return Some(leaf_index * S::NUM_JOBLETS_PER_LEAF_NODE + joblet_index);
         }
 
+        // The leaf of the hint is full: clear its bit, and scan the others.
         let leaf_bit = 1 << leaf_lane;
 
         self.clear_free_leaf_mask(subtree_index, leaf, leaf_bit);
@@ -295,6 +330,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                 return entry_index;
             }
 
+            // The lender is full: clear its bit, so that later borrows skip it.
             self.clear_free_subtree_mask(lender_index);
 
             tried_subtrees |= lender_bit;
@@ -342,6 +378,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
                     return entry_index;
                 }
 
+                // The lender is full: clear its bit, and the one of the domain when it was the last lender there.
                 self.clear_free_subtree_mask(lender_index);
 
                 tried_locals |= lender_bit;
@@ -394,6 +431,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             context.release_leaf_index
         };
 
+        // Only take over a leaf of our own subtree, so that adds stay local.
         if leaf_index / S::NUM_LEAF_NODES_PER_SUBTREE != subtree_index {
             return None;
         }
@@ -411,6 +449,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         Some(first_entry_index + taken_bit.trailing_zeros())
     }
 
+    /// Marks the release cache as empty.
     #[inline(always)]
     const fn clear_release_cache(context: &mut ThreadContext<'_, N, S>) {
         if !S::FREE_ENTRY_CACHE_BY_POINTER {
@@ -422,6 +461,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     }
 
     /// Fills the empty add cache with a run of entries of our subtree, and takes one.
+    ///
+    /// The run is bounded rather than a whole leaf, so that not every refill has to clear the free bit of a leaf.
     #[inline]
     pub(super) fn try_refill_free_entry_cache(
         &self,
@@ -433,6 +474,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             "the add cache must be empty before it is refilled"
         );
 
+        // Probe the leaf of the hint directly, before any scan of the free leaves.
         let leaf_lane = Self::BIAS.leaf_lane(context.allocation_hint);
         let joblet_lane_mask = lane_and_above_mask(Self::BIAS.joblet_lane(context.allocation_hint));
 
@@ -444,6 +486,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         );
 
         if unlikely(reserved_mask == 0) {
+            // The leaf of the hint is full: clear its bit, and scan the others.
             let mut tried_leaves = 1 << leaf_lane;
 
             self.clear_free_leaf_mask(subtree_index, self.leaf(leaf_index), tried_leaves);
@@ -461,6 +504,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             }
         }
 
+        // Take the lowest entry, and cache the rest.
         let taken_bit = reserved_mask.isolate_lowest_one();
         let first_entry_index = leaf_index * S::NUM_JOBLETS_PER_LEAF_NODE;
 
@@ -472,15 +516,18 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         Some(first_entry_index + taken_bit.trailing_zeros())
     }
 
+    /// Returns the index of a leaf from its address.
     #[inline(always)]
     fn leaf_index_of(&self, leaf: *const Leaf<N>) -> u32 {
         // Every leaf pointer comes from this tree, so this is `offset_from`, without its unsafe contract.
         ((leaf.addr() - self.nodes.leaves.addr()) / size_of::<Leaf<N>>()) as u32
     }
 
-    /// Returns entries of one leaf that the caller owns to the tree. The leaf may be null when the mask is empty.
+    /// Returns entries of one leaf that the caller owns to the tree, in one read-modify-write. The leaf may be null
+    /// when the mask is empty.
     #[inline(always)]
     pub(super) fn release_entry_run(&self, leaf: *const Leaf<N>, entry_mask: u64) {
+        // Look at the mask before the leaf: an empty cache holds a null pointer.
         if entry_mask == 0 {
             return;
         }
@@ -495,7 +542,10 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         // SAFETY: a cache with entries has a leaf, and it is a leaf of this tree.
         let leaf = unsafe { &*leaf };
 
+        // The release orders our accesses to the entries before the ones of the thread that claims them next. We own
+        // the entries, so their free bits are clear and an addition can set them.
         if unlikely(fetch_set_owned_bits(&leaf.free_joblets, entry_mask) == 0) {
+            // The leaf was full until now: publish it, and do not guard that with a load.
             let subtree_index = if Self::IS_SINGLE_SUBTREE {
                 0
             } else {
@@ -507,8 +557,10 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         }
     }
 
-    /// Returns the entries of both caches of a context to the tree.
+    /// Returns the entries of both caches of a context to the tree. [`ThreadContext::flush`] calls it, and so does the
+    /// drop of a context.
     pub(crate) fn flush_free_entry_cache(&self, context: &mut ThreadContext<'_, N, S>) {
+        // Empty the caches before the release, so that another flush has nothing to do.
         let cached_leaf = context.cached_leaf;
         let cached_entry_mask = core::mem::take(&mut context.cached_entry_mask);
         let release_leaf = context.release_leaf;

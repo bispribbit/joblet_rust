@@ -4,6 +4,9 @@
 
 //! Port of `tests/sources/test_joblet_tree_boost.cpp`.
 //!
+//!
+//! They cover which priorities a boost raises, that the joblets keep their entries, the progress of the cursor, the
+//! boosts of the spill lists, and removals that run at the same time.
 //! Every test case is ported. The checks that a boost context is valid are not: a Rust context is always bound.
 
 #![expect(
@@ -54,7 +57,7 @@ fn contains_below_is_strict<S: TestSettings>() {
 
     assert_eq!(contains_below(), [false; NUM_PRIORITIES]);
 
-    // A priority never matches its own joblets.
+    // The result is strict: a priority never matches its own joblets.
     add(
         &tree,
         &mut context,
@@ -69,9 +72,11 @@ fn contains_below_is_strict<S: TestSettings>() {
         joblets.get(REALTIME),
         Priority::Realtime.into(),
     );
+    // Nothing is more important than realtime, so its result is always false.
     assert_eq!(contains_below(), [false, true, true, true]);
 
-    // The drained tree is not checked: a deferred clear leaves parent bits set until the next add.
+    // The drained tree is not checked: a deferred clear leaves parent bits set until the next add, so it may report
+    // work that is gone.
     assert_eq!(drain(&tree, &mut context, &joblets), [REALTIME, NORMAL]);
 }
 
@@ -81,10 +86,12 @@ fn nothing_to_boost_without_more_important_work<S: TestSettings>() {
     let mut context = TestContext::new(&tree);
     let mut boost_context = BoostContext::new(&tree);
 
+    // A boost does nothing on an empty tree.
     assert_eq!(tree.boost_n(&mut boost_context, 64), 0);
 
     add_range(&tree, &mut context, &joblets, 0..100, Priority::Low);
 
+    // Nor does it when no more important work waits.
     assert_eq!(tree.boost_n(&mut boost_context, 64), 0);
 
     let stats = tree.stats();
@@ -103,14 +110,14 @@ fn raises_a_waiting_priority_by_one<S: TestSettings>() {
     add_range(&tree, &mut context, &joblets, 0..5, Priority::Normal);
     add_range(&tree, &mut context, &joblets, 5..15, Priority::Low);
 
-    // Nothing waits above normal, so only the low joblets move.
+    // Nothing waits above normal, so only the low joblets move, and no more than the requested number.
     assert_eq!(tree.boost_n(&mut boost_context, 4), 4);
 
     let stats = tree.stats();
     assert_eq!(stats.num_joblets, [0, 0, 9, 6]);
     assert_eq!(stats.num_total_joblets, 15);
 
-    // A boost moves work bits and leaves the entries alone.
+    // A boost moves work bits in place and leaves the entries alone, so the accounting still balances.
     let stats = flushed_stats(&tree, &mut [&mut context]);
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
@@ -129,10 +136,11 @@ fn raises_one_priority_per_call_and_never_to_realtime<S: TestSettings>() {
     add_range(&tree, &mut context, &joblets, 4..11, Priority::Normal);
     add_range(&tree, &mut context, &joblets, 11..22, Priority::Low);
 
-    // Normal goes before low, so no low joblet moves twice in the first call.
+    // High never rises to realtime. Normal goes before low, so a low joblet moves up by one priority per call at most.
     assert_eq!(tree.boost_n(&mut boost_context, 100), 7 + 11);
     assert_eq!(tree.stats().num_joblets, [1, 3 + 7, 11, 0]);
 
+    // The second call raises the same joblets from normal to high, and still stops below realtime.
     assert_eq!(tree.boost_n(&mut boost_context, 100), 11);
     assert_eq!(tree.stats().num_joblets, [1, 3 + 7 + 11, 0, 0]);
 
@@ -162,7 +170,8 @@ fn boosted_joblets_keep_their_entries<S: TestSettings>() {
 
     assert_eq!(tree.boost_n(&mut boost_context, 3), 3);
 
-    // The normal joblet and the three boosted ones come first.
+    // The normal joblet and the three boosted ones come first. A boost leaves the entries alone, so the removals return
+    // the very joblets that the adds stored.
     let mut removed: Vec<_> = (0..4)
         .map(|_| joblets.index_of(tree.try_remove(&mut context).unwrap()))
         .collect();
@@ -177,6 +186,7 @@ fn boosted_joblets_keep_their_entries<S: TestSettings>() {
 // The next two tests boost one joblet per turn, remove it, and add it back as low. The flush before the add returns
 // the entry to the tree, so that the joblet goes back where it was: a boost without a cursor would find it again.
 
+/// Two leaves of low joblets wait behind one normal joblet.
 fn visits_every_joblet_before_it_visits_one_twice<S: TestSettings>() {
     let num_low = 2 * S::NUM_JOBLETS_PER_LEAF_NODE;
     let normal = num_low;
@@ -232,6 +242,8 @@ fn visits_every_joblet_before_it_visits_one_twice<S: TestSettings>() {
     assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..num_low + 1);
 }
 
+/// The low joblets are in two subtrees, and the normal one is in a third. The cursor has to advance across the
+/// subtrees, instead of going around inside subtree 0.
 fn moves_on_to_the_next_subtree<S: TestSettings>() {
     let num_low_per_subtree = S::NUM_JOBLETS_PER_LEAF_NODE;
     let num_low = 2 * num_low_per_subtree;
@@ -276,6 +288,7 @@ fn moves_on_to_the_next_subtree<S: TestSettings>() {
 
         num_boosts[boosted as usize] += 1;
 
+        // The context that added the joblet returns its entry, so that the joblet goes back there.
         let owner = &mut contexts[(boosted / num_low_per_subtree) as usize];
         owner.flush();
         add(&tree, owner, joblets.get(boosted), Priority::Low.into());
@@ -311,10 +324,11 @@ fn raises_spilled_joblets_after_the_resident_ones<S: TestSettings>() {
     assert_eq!(stats.num_spilled_joblets, NUM_SPILLED_LOW + 1);
     assert_eq!(stats.num_joblets, [0, 0, 1, num_low]);
 
+    // More boosts than there are low joblets in the entries, so that the rest of them goes to the spilled ones.
     let num_boosts = TestTree::<S>::NUM_JOBLETS_PER_SUBTREE - 1 + NUM_SPILLED_TO_BOOST;
     assert_eq!(tree.boost_n(&mut boost_context, num_boosts), num_boosts);
 
-    // A spilled joblet moves from one spill list to another.
+    // A spilled joblet moves from one spill list to another, so as many joblets are spilled as before.
     let stats = tree.stats();
     assert_eq!(stats.num_spilled_joblets, NUM_SPILLED_LOW + 1);
     assert_eq!(
@@ -324,11 +338,14 @@ fn raises_spilled_joblets_after_the_resident_ones<S: TestSettings>() {
     assert_eq!(stats.num_total_joblets, num_low + 1);
     assert_eq!(num_accounted_entries(&stats), tree.capacity());
 
+    // Every resident and every spilled joblet comes back exactly once.
     assert_each_removed_once(drain(&tree, &mut context, &joblets), 0..num_low + 1);
 
     assert_empty(&tree, [&mut context]);
 }
 
+/// The low joblets in the entries are more than one full period of boosts can raise. Without the periodic turn of the
+/// spill lists, they would take every budget and starve the spilled joblets.
 fn reaches_the_spill_lists_while_residents_take_the_whole_budget<S: TestSettings>() {
     const NUM_SPILLED_LOW: u32 = 64;
     const BUDGET: u32 = 16;
@@ -361,8 +378,8 @@ fn reaches_the_spill_lists_while_residents_take_the_whole_budget<S: TestSettings
 
     assert_eq!(tree.stats().num_spilled_joblets, NUM_SPILLED_LOW + 1);
 
-    // Later calls also raise what the call before them raised to normal. The last one of the period looks at the
-    // spill lists first.
+    // The first call raises low to normal. Each later one raises normal to high, and low to normal. The last one of the
+    // period looks at the spill lists first.
     assert_eq!(tree.boost_n(&mut boost_context, BUDGET), BUDGET);
 
     for _ in 1..period {
@@ -377,19 +394,22 @@ fn reaches_the_spill_lists_while_residents_take_the_whole_budget<S: TestSettings
     assert_eq!(stats.num_joblets[Priority::Normal as usize], BUDGET);
     assert_eq!(stats.num_spilled_joblets, NUM_SPILLED_LOW + 1);
 
-    // Removals seat the most important spilled joblets, so the boosted ones come out before the other low joblets.
+    // The high joblets come out first, and each removal seats the most important spilled joblet. So the spilled joblets
+    // that were boosted to normal enter at normal, and come out before the other low joblets.
     let removed = drain(&tree, &mut context, &joblets);
     let num_spilled_raised = removed[..(1 + period * BUDGET) as usize]
         .iter()
         .filter(|&&index| (num_resident..num_low).contains(&index))
         .count();
 
+    // The single turn of the spill lists raised exactly the budget.
     assert_eq!(num_spilled_raised, BUDGET as usize);
     assert_each_removed_once(removed, 0..num_low + 1);
 
     assert_empty(&tree, [&mut context]);
 }
 
+/// Two workers remove joblets and add them back at random priorities, while a heartbeat thread boosts.
 fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
     const NUM_WORKERS: u32 = 2;
     const NUM_ROUNDS: u32 = 16;
@@ -404,6 +424,7 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
     let mut contexts = [0, 1].map(|index| TestContext::with_subtree(&tree, index));
     let mut boost_context = BoostContext::new(&tree);
 
+    // Joblets of every priority before the threads start, so that the first boost finds a mix.
     let mut random = Random::new(1234);
 
     for index in 0..num_joblets {
@@ -464,6 +485,7 @@ fn loses_no_joblet_against_concurrent_removals<S: TestSettings>() {
             .into_iter()
             .all(|num_runs| num_runs.into_inner() == NUM_ROUNDS)
     );
+    // The heartbeat raised work during the run.
     assert_ne!(num_boosted, 0);
 
     assert_empty(&tree, []);

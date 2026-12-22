@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Nicholas Frechette & Joblet contributors
 // SPDX-License-Identifier: MIT (see LICENSE)
 
-//! Adds.
+//! Adds: into a cached entry, into a free entry of our own subtree, into one that another subtree lends, and into a
+//! full tree.
+//!
+//! See `free_entry_cache.md`, `batch_add.md` and `descent_and_tail_calls.md` in `docs/details` of the C++ library.
 
 use super::{INVALID_INDEX, Tree, work_masks::AddResult};
 use crate::bits::lane_and_above_mask;
@@ -14,7 +17,8 @@ use crate::thread_context::ThreadContext;
 /// Panics because a context is bound to another tree.
 ///
 /// It returns, and an unknown pointer, as far as the compiler knows. Otherwise a hot caller would *call* it and need a
-/// stack frame for that, where it now ends on a jump.
+/// stack frame for that, where it now ends on a jump. It panics in release builds too, before the call can corrupt the
+/// state of a tree.
 #[cold]
 #[inline(never)]
 pub(super) fn invalid_context_trap() -> *mut Joblet {
@@ -132,15 +136,19 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         let joblet = joblet.into_raw();
         Self::assert_not_added(joblet);
 
+        // Spend a cached entry only after the validation of the context, so that a call with a foreign context never
+        // writes into a leaf of another tree.
         let cached_entry_mask = context.cached_entry_mask;
 
         if unlikely(cached_entry_mask == 0) {
+            // This has to stay a jump, so that an add has no stack frame.
             return self.add_with_empty_cache(context, joblet, priority);
         }
 
         let remaining_mask = cached_entry_mask & (cached_entry_mask - 1);
         context.cached_entry_mask = remaining_mask;
 
+        // Isolate the lowest set bit with XOR, which avoids a shift by `trailing_zeros`.
         let joblet_bit = cached_entry_mask ^ remaining_mask;
 
         // SAFETY: the context owns this entry, and `cached_leaf_entries` is the first one of its leaf. The store
@@ -154,6 +162,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
         let leaf_index = context.cached_leaf_index;
 
+        // Through the cached pointer or through the index, see `TreeSettings::FREE_ENTRY_CACHE_BY_POINTER`.
         let leaf = if S::FREE_ENTRY_CACHE_BY_POINTER {
             // SAFETY: a cache with entries has a leaf, of this tree.
             unsafe { &*context.cached_leaf }
@@ -170,7 +179,11 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     }
 
     per_instruction_set! {
-        /// The cold path of an add: takes over the release cache, or refills the add cache.
+        /// The cold path of an add, for an empty add cache: takes over the release cache, or refills the add cache, or
+        /// goes on with a full subtree.
+        ///
+        /// It gets the subtree from the context and not as one more argument: the four that it has fit in the registers
+        /// of Win64, so that an add jumps here without a stack frame.
         fn add_with_empty_cache(context: &mut ThreadContext<'_, N, S>, joblet: *mut Joblet, priority: u32) -> AddResult<S> = add_with_empty_cache_body;
     }
 
@@ -183,6 +196,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
     ) -> AddResult<S> {
         let subtree_index = Self::subtree_index_of_context(context);
 
+        // Spend an entry that this thread owns already before the look at the spill lists: it takes nothing from the
+        // tree that a spilled joblet could wait for.
         let mut entry_index = if S::FREE_ENTRY_RELEASE_CACHE {
             self.try_take_release_cache_entry(context, subtree_index)
         } else {
@@ -191,7 +206,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
 
         if entry_index.is_none() {
             entry_index = if unlikely(self.has_spilled_work()) {
-                // Take one entry only while spilled joblets wait for theirs.
+                // Take one entry only, and do not refill the cache, while spilled joblets wait for theirs.
                 self.try_allocate_entry(subtree_index, context.allocation_hint)
             } else {
                 self.try_refill_free_entry_cache(context, subtree_index)
@@ -206,8 +221,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.publish_entry_for_add(entry_index, joblet, priority)
     }
 
-    /// Dispatches an add when our subtree is full. The borrow has its own function, so that an eviction does not save
-    /// registers for it.
+    /// Dispatches an add when our subtree is full: borrows an entry if another subtree may have one, or else evicts or
+    /// spills. The borrow has its own function, so that an eviction does not save registers for it.
     #[inline(never)]
     fn add_to_full_tree(
         &self,
@@ -216,13 +231,16 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         priority: u32,
         subtree_index: u32,
     ) -> AddResult<S> {
+        // A relaxed hint: the scan of the borrow loads the free masks of the lenders with acquire.
         if self.has_free_subtree_other_than(subtree_index) {
             return self.add_to_full_subtree(allocation_hint, joblet, priority, subtree_index);
         }
 
+        // The tree is full.
         self.evict_or_spill_joblet(joblet, priority, subtree_index)
     }
 
+    /// Borrows a free entry of another subtree, and evicts or spills when there is none left.
     #[inline(never)]
     fn add_to_full_subtree(
         &self,
@@ -266,6 +284,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             return Self::empty_add_result();
         }
 
+        // Reject joblets that are in the batch twice, or in a tree already.
         if crate::HAS_ASSERT_CHECKS {
             for joblet in joblets {
                 Self::assert_not_added(joblet.into_raw());
@@ -283,6 +302,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             let mut remaining_mask = cached_entry_mask;
             let mut num_taken = 0;
 
+            // Store the joblets into the cached entries, and clear the bits of these in one pass.
             loop {
                 // SAFETY: the context owns this entry, `cached_leaf_entries` is the first one of its leaf, and
                 // `num_taken` is below the number of joblets.
@@ -323,6 +343,8 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
             }
         }
 
+        // Probe the leaf of the hint directly, so that a batch that fits in it costs two read-modify-writes: one that
+        // reserves and one that publishes.
         let leaf_lane = Self::BIAS.leaf_lane(context.allocation_hint);
         let joblet_lane_mask = lane_and_above_mask(Self::BIAS.joblet_lane(context.allocation_hint));
         let leaf_index = subtree_index * S::NUM_LEAF_NODES_PER_SUBTREE + leaf_lane;
@@ -348,12 +370,16 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         self.add_batch_to_full_leaf(context, joblets, priority)
     }
 
+    /// Returns the result of an empty batch: an idle mask of 0 when the settings ask for one.
     #[inline(always)]
     fn empty_add_result() -> AddResult<S> {
         super::idle::add_result::<S::IdleWake>(|| 0)
     }
 
-    /// The cold path of a batch, when the leaf of the hint cannot hold all of it.
+    /// The cold path of a batch, when the leaf of the hint cannot hold all of it. It never touches the entry caches of
+    /// the context.
+    ///
+    /// Out of line, so that the path of a batch that fits in one leaf stays free of the loops over leaves.
     #[inline(never)]
     fn add_batch_to_full_leaf(
         &self,
@@ -366,6 +392,7 @@ impl<const N: usize, S: TreeSettings> Tree<N, S> {
         let leaf_lane = Self::BIAS.leaf_lane(allocation_hint);
         let joblet_lane_mask = lane_and_above_mask(Self::BIAS.joblet_lane(allocation_hint));
 
+        // The leaf of the hint is full: clear its bit, and skip it in the scan below.
         let mut tried_leaves = 1 << leaf_lane;
 
         self.clear_free_leaf_mask(

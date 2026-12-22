@@ -4,8 +4,10 @@
 
 //! Jobs of different types in one tree, run through a trait object.
 //!
-//! A joblet is found again through a thin pointer, which has no room for the vtable of a `dyn Trait`. So the job that is
-//! in the tree is a small struct of one type, and it owns the trait object. Read `function_pointer_dispatch` first.
+//! Jobs of different types and sizes can share a tree this way, without a function pointer in each. A joblet is found
+//! again through a thin pointer, which has no room for the vtable of a `dyn Trait`. So the job that is in the tree is a
+//! small struct of one type, and it owns the trait object. To put structs of different types into one tree instead,
+//! tell them apart by a tag: see `tagged_dispatch`. Read `function_pointer_dispatch` first.
 
 #![expect(
     unsafe_code,
@@ -18,6 +20,7 @@ use joblet::{Joblet, Priority, ThreadContext, Tree};
 
 const NUM_JOBS_PER_TYPE: u32 = 16;
 
+/// What all the jobs have in common. The tree knows nothing about it.
 trait Work {
     fn execute(&mut self);
 
@@ -29,6 +32,7 @@ trait Work {
 #[repr(C)]
 struct Job {
     joblet: Joblet,
+    /// In a box, so that every job has the same size and all of them fit in one vector.
     work: Box<dyn Work>,
 }
 

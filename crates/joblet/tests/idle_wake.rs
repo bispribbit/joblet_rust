@@ -51,6 +51,7 @@ impl<S> IdleSettings for S where
 {
 }
 
+// Each test runs with idle wakes on top of the defaults, and on top of every other option flipped.
 settings_and_flipped! {
     Idle, IdleFlipped {
         type IdleWake = IdleWake;
@@ -75,10 +76,11 @@ const _: () = assert!(IdleWake::IS_ENABLED && !NoIdleWake::IS_ENABLED);
 const NO_WORKER: IdleMask = IdleMask(0);
 const ALL_SUBTREES: u64 = u64::MAX;
 
-/// Where workers sleep until an add claims their subtree.
+/// Where workers sleep until an add claims their subtree: what a program has to bring along to use the idle mask.
 ///
-/// A claim can come before its worker sleeps: it leaves a token, which the next worker of that subtree takes instead
-/// of sleeping. One lock guards the sleepers and the tokens, so no wake falls in between.
+/// A claim can come before its worker sleeps: it leaves a token, which the next worker of that subtree takes instead of
+/// sleeping. One lock guards the sleepers and the tokens, so a wake either finds a sleeper or leaves a token, and never
+/// falls in between.
 struct IdleWait {
     state: Mutex<IdleWaitState>,
     /// One per worker.
@@ -119,6 +121,7 @@ impl IdleWait {
         }
     }
 
+    /// Wakes one sleeper of the subtree, or leaves a token if none sleeps yet.
     fn wake_subtree(&self, subtree_index: u32) {
         let mut state = self.state.lock();
 
@@ -230,6 +233,9 @@ fn run_worker<'tree, S: IdleSettings>(
     }
 }
 
+/// The policy of one awake worker per subtree. Two workers share subtree 0. While the first one stays awake, an add
+/// reports no idle subtree, even though the second one sleeps. Once both are parked, the next add reports the subtree,
+/// and one claim takes the bit.
 fn wakes_no_second_worker_of_a_subtree_that_has_one_awake<S: IdleSettings>() {
     let joblets = Joblets::new(3);
     let tree = TestTree::<S>::new(1).unwrap();
@@ -237,6 +243,7 @@ fn wakes_no_second_worker_of_a_subtree_that_has_one_awake<S: IdleSettings>() {
     let mut second_context = TestContext::with_subtree(&tree, 0);
     let mut producer_context = TestContext::with_subtree(&tree, 0);
 
+    // Nobody sleeps yet, so there is nobody to report.
     assert_eq!(
         add(&tree, &mut producer_context, joblets.get(0), 0),
         NO_WORKER
@@ -271,8 +278,11 @@ fn wakes_no_second_worker_of_a_subtree_that_has_one_awake<S: IdleSettings>() {
     assert_eq!(tree.stats().num_total_joblets, 0);
 }
 
-/// A parent adds a child and waits for it. Its worker is awake, so the add reports nobody to wake, although the other
-/// worker of the subtree sleeps: without the handover, both would wait for ever.
+/// The rule for a worker that leaves the scheduler to wait: it must wake a sleeper of its subtree first.
+///
+/// A parent adds a child and waits for it. Its worker is awake, and cleared the idle bit when it woke up, so the add
+/// reports nobody to wake, although the other worker of the subtree sleeps: without the handover, both would wait for
+/// ever.
 fn a_worker_that_hands_its_subtree_over_before_it_waits_lets_the_pool_finish<S: IdleSettings>() {
     const NUM_WORKERS: usize = 2;
     const NUM_PARENTS: u32 = 200;
@@ -308,7 +318,7 @@ fn a_worker_that_hands_its_subtree_over_before_it_waits_lets_the_pool_finish<S: 
             let idle_mask = add(&tree, context, joblets.get(child_index), 0);
             idle_wait.wake_after_add(&tree, idle_mask);
 
-            // The handover.
+            // The handover: a sleeper takes over subtree 0 before this worker leaves the scheduler to wait.
             idle_wait.wake_subtree(0);
 
             wait_until_done(child_index, HANG_TIMEOUT);
@@ -506,6 +516,9 @@ const fn overflow_burst<S: IdleSettings>() -> u32 {
 /// Runs bursts of jobs, each of which has to be done before the next one starts: every burst ends with all workers
 /// about to sleep, where a miss that nobody owes strands work.
 ///
+/// More than four workers share the four subtrees, and the last run has twice as many workers as cores. No job waits
+/// for another one, so no worker leaves the scheduler.
+///
 /// `add_burst` adds that many jobs, and each of them has two descendants, which `run_job` adds.
 fn run_stress<S: IdleSettings>(
     num_bursts: usize,
@@ -565,6 +578,7 @@ const fn next_priority(priority: u32) -> u32 {
     (priority + 1) % NUM_PRIORITIES as u32
 }
 
+/// The producer and the workers add one job at a time.
 fn strands_no_work_under_workers_parked_on_the_idle_mask<S: IdleSettings>() {
     run_stress::<S>(
         600,
@@ -589,6 +603,8 @@ fn strands_no_work_under_workers_parked_on_the_idle_mask<S: IdleSettings>() {
     );
 }
 
+/// The producer and the workers add batches: small ones, ones that need several leaves, and ones that overflow the
+/// tree.
 fn batch_add_strands_no_work_under_workers_parked_on_the_idle_mask<S: IdleSettings>() {
     run_stress::<S>(
         300,
@@ -616,6 +632,8 @@ fn batch_add_strands_no_work_under_workers_parked_on_the_idle_mask<S: IdleSettin
     );
 }
 
+/// Covers the ways out of a batch add: an empty batch, the cached entries, the leaf of the hint, a scan of several
+/// leaves, a scan that finds too few entries, and a full tree.
 fn batch_add_returns_the_idle_mask_on_every_exit<S: IdleSettings>() {
     /// Adds a batch while the worker waits, and returns the mask of the add.
     fn add_while_idle<S: IdleSettings>(
@@ -654,7 +672,7 @@ fn batch_add_returns_the_idle_mask_on_every_exit<S: IdleSettings>() {
     // An empty batch gives nobody a reason to wake up.
     assert_eq!(add_while_idle(&worker, &mut producer, &[]), NO_WORKER);
 
-    // From the cache of the context, which the single add fills.
+    // From the cache of the context, which the single add fills. Small batches spend from it.
     assert_eq!(add(&tree, &mut producer, jobs[0], 0), NO_WORKER);
     assert_eq!(
         add_batch(&tree, &mut producer, &jobs[1..3], 0),
@@ -667,14 +685,14 @@ fn batch_add_returns_the_idle_mask_on_every_exit<S: IdleSettings>() {
     );
     drain(&mut worker, &mut producer);
 
-    // From one leaf, with an empty cache.
+    // From the leaf of the allocation hint, with an empty cache.
     assert_eq!(
         add_while_idle(&worker, &mut producer, &jobs[..4]),
         IdleMask(1)
     );
     drain(&mut worker, &mut producer);
 
-    // From more than one leaf.
+    // From more than one leaf: `add_batch_to_full_leaf` finishes in its scan of the leaves.
     let num_jobs = S::NUM_JOBLETS_PER_LEAF_NODE as usize + 4;
     assert_eq!(
         add_while_idle(&worker, &mut producer, &jobs[..num_jobs]),
@@ -682,7 +700,7 @@ fn batch_add_returns_the_idle_mask_on_every_exit<S: IdleSettings>() {
     );
     drain(&mut worker, &mut producer);
 
-    // Into the last two entries, with four joblets that spill.
+    // Into the last two entries, which the scan finds, with four joblets that spill.
     let (first_jobs, last_jobs) = jobs.split_at(num_resident - 2);
     assert_eq!(add_batch(&tree, &mut producer, first_jobs, 0), NO_WORKER);
     producer.flush();
@@ -691,7 +709,7 @@ fn batch_add_returns_the_idle_mask_on_every_exit<S: IdleSettings>() {
         IdleMask(1)
     );
 
-    // Into a full tree.
+    // Into a full tree, where every joblet spills.
     assert_eq!(
         add_while_idle(&worker, &mut producer, &last_jobs[6..10]),
         IdleMask(1)
@@ -723,6 +741,8 @@ fn idle_calls_reject_a_context_of_another_tree() {
     assert_eq!(tree.stats().num_total_joblets, 0);
 }
 
+/// A claim keeps to the preferred mask when it has to try again, and only falls back to the other subtrees when no
+/// preferred one is idle.
 fn claim_idle_worker_keeps_the_preferred_mask_across_retries<S: IdleSettings>() {
     const NEAR: u64 = 1 << 2 | 1 << 3;
 
@@ -801,6 +821,7 @@ fn claim_idle_worker_keeps_the_preferred_mask_across_retries<S: IdleSettings>() 
     assert_eq!(tree.stats().num_total_joblets, 0);
 }
 
+/// The idle mask reports the subtrees that wait after a boost, and follows the claims.
 fn idle_mask_returns_waiting_subtrees_after_boost_n<S: IdleSettings>() {
     let joblets = Joblets::new(2);
     let [high_job, low_job] = [joblets.get(0), joblets.get(1)];
@@ -943,6 +964,7 @@ fn run_boost_stress<S: IdleSettings>(num_workers: usize, seed: u64) -> u64 {
 
         let mut num_expected = NUM_SEED_JOBS;
 
+        // Until the first boost, the workers are right to sleep next to these jobs.
         pool.wait_for_jobs(num_expected, true, || {
             num_boosted.load(Acquire) != 0 && is_quiet()
         })

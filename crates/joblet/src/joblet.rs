@@ -11,11 +11,12 @@ use crate::sync::{AtomicPtr, Relaxed, Release};
 /// The intrusive node of a work item.
 ///
 /// Embed one in your job, as its first field with `#[repr(C)]` so that a pointer to one converts to a pointer to the
-/// other, and hand its address to [`Tree::add`](crate::Tree::add). The tree stores no payload and no callback: your
-/// removal loop converts the pointer back and runs the job as it likes.
+/// other, and hand its address to [`Tree::add`](crate::Tree::add). The tree stores no payload and no callback, so every
+/// job stays as small as possible: your removal loop converts the pointer back and runs the job as it likes, directly,
+/// through a function pointer, or through a trait object.
 ///
-/// Make the pointer from the job, not from its field: a pointer made from a reference to the joblet may only be used for
-/// the joblet, and turning it back into one to the job is undefined behavior.
+/// Make the pointer from the job, not from its field: a pointer made from a reference to the joblet may only be used
+/// for the joblet, and turning it back into one to the job is undefined behavior.
 ///
 /// ```
 /// use core::ptr::NonNull;
@@ -36,19 +37,28 @@ use crate::sync::{AtomicPtr, Relaxed, Release};
 /// assert_eq!(job.input, 3);
 /// ```
 ///
-/// A joblet must stay at its address, alive, from the add until the removal that returns it.
+/// A joblet must stay at its address, alive, from the add until the removal that returns it. It must not be added again
+/// in between.
 #[repr(C, align(8))]
 pub struct Joblet {
     /// Null outside a tree, 1 while resident (with assert checks only), or the link of a spill list.
+    ///
+    /// The link holds the address of the next spilled joblet, with bit 0 set. With tags, bits 0 to 2 hold the tag of
+    /// this joblet instead while it is spilled.
     state: AtomicPtr<Self>,
     _pinned: PhantomPinned,
 }
 
 impl Joblet {
     /// Marks a joblet that is in a tree, and terminates or tags the links of an untagged spill list.
+    ///
+    /// Bit 0 is free for this because a joblet is aligned to 8. Masking it off gives the next spilled joblet. A joblet
+    /// that is not spilled masks to null, just like the tail of a spill list.
     const ADDED: usize = 1;
 
     /// Terminates a tagged spill list: with tag 0, a null link would read as "not added".
+    ///
+    /// Bits 0 to 2 hold the tag, so this is the first address above them. It is never the address of a joblet.
     const TAGGED_SPILL_END: usize = 8;
 
     /// Creates a joblet that is in no tree.
@@ -70,7 +80,7 @@ impl Joblet {
         }
     }
 
-    /// Claims the joblet for a tree. Returns false if it is already in one.
+    /// Claims the joblet for a tree. Returns false if it is already in one. Only assert checks use this.
     #[inline]
     pub(crate) fn try_mark_added(&self) -> bool {
         self.state
@@ -117,6 +127,8 @@ impl fmt::Debug for Joblet {
 }
 
 /// The state word of a spilled joblet: the address of its successor, and its tag in the low bits.
+///
+/// Without tags, the conversions to and from a tag do nothing.
 #[derive(Clone, Copy)]
 pub struct SpillLink(*mut Joblet);
 
@@ -178,13 +190,24 @@ fn tag_of(raw: *mut Joblet) -> u32 {
 /// [`Handle`](crate::TreeSettings::Handle).
 ///
 /// The tag comes back from the removal, for example to select what kind of job to run. It rides in the low bits of
-/// the address and takes no storage.
+/// the address and takes no storage in the [`Joblet`]:
+///
+/// ```text
+/// tree.add(&mut context, JobletPtr::new(job, KIND_RENDER), priority);
+///
+/// while let Some(joblet) = tree.try_remove(&mut context) {
+///     dispatch_by_kind(joblet.tag(), joblet.joblet());
+/// }
+/// ```
+///
+/// This is a transparent wrapper of a pointer that is not null, so an empty removal is a null pointer, and a removal
+/// returns either in a register. A result that passes through memory would break the tail calls of the removals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct JobletPtr(NonNull<Joblet>);
 
 impl JobletPtr {
-    /// Packs the address of a joblet with a tag.
+    /// Packs the address of a joblet with a tag. There is no default tag.
     ///
     /// # Panics
     /// If `tag` is larger than [`MAX_TAG`], or if the address is not aligned.
@@ -196,7 +219,7 @@ impl JobletPtr {
         Self(joblet.map_addr(|address| address | tag as usize))
     }
 
-    /// Returns the address of the joblet.
+    /// Returns the address of the joblet, without the tag.
     #[inline]
     pub fn joblet(self) -> NonNull<Joblet> {
         // SAFETY: `new` got an aligned address that is not null, so clearing the tag gives it back.
