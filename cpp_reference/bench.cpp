@@ -100,33 +100,41 @@ static void pin_thread(uint32_t thread_index)
 #endif
 }
 
+// A value alone on its line, like `Padded` in bench.rs. `alignas` on a variable only places its start: the compiler may
+// still put other variables in the rest of the line, and every write would take them away from the other threads.
+template<class value_t>
+struct alignas(128) padded_t
+{
+	value_t value{};
+};
+
 // Lets several threads start and end a measured window together.
 //
 // It spins with a hint to the processor, because a thread that sleeps or yields takes long to come back.
-struct alignas(128) spin_barrier_t
+struct spin_barrier_t
 {
 	explicit spin_barrier_t(uint32_t num_threads_) : num_threads(num_threads_) {}
 
 	void wait()
 	{
-		const uint32_t round_before = round.load(std::memory_order_acquire);
-		if (num_waiting.fetch_add(1, std::memory_order_acq_rel) + 1 == num_threads)
+		const uint32_t round_before = round.value.load(std::memory_order_acquire);
+		if (num_waiting.value.fetch_add(1, std::memory_order_acq_rel) + 1 == num_threads)
 		{
-			num_waiting.store(0, std::memory_order_relaxed);
-			round.store(round_before + 1, std::memory_order_release);
+			num_waiting.value.store(0, std::memory_order_relaxed);
+			round.value.store(round_before + 1, std::memory_order_release);
 			return;
 		}
-		while (round.load(std::memory_order_acquire) == round_before)
+		while (round.value.load(std::memory_order_acquire) == round_before)
 			cpu_relax();
 	}
 
 	uint32_t num_threads;
-	std::atomic<uint32_t> num_waiting{ 0 };
-	alignas(128) std::atomic<uint32_t> round{ 0 };
+	padded_t<std::atomic<uint32_t>> num_waiting;
+	padded_t<std::atomic<uint32_t>> round;
 };
 
 // A job of one line, so that a pool causes no false sharing: jobs move between cores in the rows with several threads.
-struct alignas(k_false_sharing_size) job_t : joblet_t
+struct alignas(128) job_t : joblet_t
 {
 	uint32_t index = 0;
 	std::atomic<uint32_t> num_pending{ 0 };
@@ -181,11 +189,6 @@ static void parallel(uint32_t num_threads, fn_t&& fn)
 	for (std::thread& thread : threads)
 		thread.join();
 }
-
-struct alignas(128) padded_count_t
-{
-	uint64_t value = 0;
-};
 
 //////////////////////////////////////////////////////////////////////////
 // Settings
@@ -588,7 +591,7 @@ static double bench_scaling(uint32_t num_threads, uint32_t num_subtrees, uint32_
 	bench_tree_t<settings_t> tree(num_subtrees);
 	std::vector<job_t> jobs(size_t(num_threads) * num_resident);
 	spin_barrier_t barrier(num_threads);
-	std::vector<padded_count_t> counts(num_threads);
+	std::vector<padded_t<uint64_t>> counts(num_threads);
 	std::atomic<int64_t> deadline{ 0 };
 	double seconds = 0.0;
 	parallel(num_threads, [&](uint32_t thread_index)
@@ -612,7 +615,7 @@ static double bench_scaling(uint32_t num_threads, uint32_t num_subtrees, uint32_
 	while (tree.try_remove(context) != nullptr)
 		;
 	uint64_t num_ops = 0;
-	for (const padded_count_t& count : counts)
+	for (const padded_t<uint64_t>& count : counts)
 		num_ops += count.value;
 	return seconds * 1.0e9 / double(num_ops);
 }
@@ -727,22 +730,23 @@ static double bench_fork_join(uint32_t num_threads)
 	for (uint32_t index = 0; index < k_num_jobs; ++index)
 		jobs[index].index = index;
 	spin_barrier_t barrier(num_threads);
-	alignas(128) std::atomic<uint32_t> num_leaves_left{ 0 };
-	alignas(128) std::atomic<bool> is_done{ false };
-	total_t total;
+	padded_t<std::atomic<uint32_t>> num_leaves_left;
+	padded_t<std::atomic<bool>> is_done;
+	// Thread 0 writes the total, which is on its own stack in bench.rs.
+	padded_t<total_t> total;
 	parallel(num_threads, [&](uint32_t thread_index)
 	{
 		context_t context(tree, thread_index);
 		while (true)
 		{
 			if (thread_index == 0)
-				num_leaves_left.store(k_num_jobs / 2 + 1, std::memory_order_relaxed);
+				num_leaves_left.value.store(k_num_jobs / 2 + 1, std::memory_order_relaxed);
 			barrier.wait();
 			const auto start = bench_clock_t::now();
 			if (thread_index == 0)
 				// In the measured time, because it is part of the traversal.
 				tree.add(context, jobs[0], k_normal);
-			while (num_leaves_left.load(std::memory_order_acquire) != 0)
+			while (num_leaves_left.value.load(std::memory_order_acquire) != 0)
 			{
 				while (joblet_t* joblet = tree.try_remove(context))
 				{
@@ -753,21 +757,21 @@ static double bench_fork_join(uint32_t num_threads)
 						tree.add(context, jobs[2 * index + 2], k_normal);
 					}
 					else
-						num_leaves_left.fetch_sub(1, std::memory_order_acq_rel);
+						num_leaves_left.value.fetch_sub(1, std::memory_order_acq_rel);
 				}
 			}
 			barrier.wait();
 			if (thread_index == 0)
 			{
-				total.add(seconds_between(start, bench_clock_t::now()), k_num_jobs);
-				is_done.store(total.is_done(), std::memory_order_relaxed);
+				total.value.add(seconds_between(start, bench_clock_t::now()), k_num_jobs);
+				is_done.value.store(total.value.is_done(), std::memory_order_relaxed);
 			}
 			barrier.wait();
-			if (is_done.load(std::memory_order_relaxed))
+			if (is_done.value.load(std::memory_order_relaxed))
 				break;
 		}
 	});
-	return total.ns_per_op();
+	return total.value.ns_per_op();
 }
 
 // A stencil of 64 jobs a step: a job runs once its three neighbors of the step before did. Time per job.
@@ -784,9 +788,10 @@ static double bench_task_graph_stencil(uint32_t num_threads)
 	for (uint32_t index = 0; index < k_num_jobs; ++index)
 		jobs[index].index = index;
 	spin_barrier_t barrier(num_threads);
-	alignas(128) std::atomic<uint32_t> num_last_left{ 0 };
-	alignas(128) std::atomic<bool> is_done{ false };
-	total_t total;
+	padded_t<std::atomic<uint32_t>> num_last_left;
+	padded_t<std::atomic<bool>> is_done;
+	// Thread 0 writes the total, which is on its own stack in bench.rs.
+	padded_t<total_t> total;
 	parallel(num_threads, [&](uint32_t thread_index)
 	{
 		context_t context(tree, thread_index);
@@ -796,14 +801,14 @@ static double bench_task_graph_stencil(uint32_t num_threads)
 			{
 				for (job_t& job : jobs)
 					job.num_pending.store(3, std::memory_order_relaxed);
-				num_last_left.store(k_width, std::memory_order_relaxed);
+				num_last_left.value.store(k_width, std::memory_order_relaxed);
 			}
 			barrier.wait();
 			const auto start = bench_clock_t::now();
 			if (thread_index == 0)
 				for (uint32_t index = 0; index < k_width; ++index)
 					tree.add(context, jobs[index], k_normal);
-			while (num_last_left.load(std::memory_order_acquire) != 0)
+			while (num_last_left.value.load(std::memory_order_acquire) != 0)
 			{
 				while (joblet_t* joblet = tree.try_remove(context))
 				{
@@ -822,21 +827,21 @@ static double bench_task_graph_stencil(uint32_t num_threads)
 						}
 					}
 					else
-						num_last_left.fetch_sub(1, std::memory_order_acq_rel);
+						num_last_left.value.fetch_sub(1, std::memory_order_acq_rel);
 				}
 			}
 			barrier.wait();
 			if (thread_index == 0)
 			{
-				total.add(seconds_between(start, bench_clock_t::now()), k_num_jobs);
-				is_done.store(total.is_done(), std::memory_order_relaxed);
+				total.value.add(seconds_between(start, bench_clock_t::now()), k_num_jobs);
+				is_done.value.store(total.value.is_done(), std::memory_order_relaxed);
 			}
 			barrier.wait();
-			if (is_done.load(std::memory_order_relaxed))
+			if (is_done.value.load(std::memory_order_relaxed))
 				break;
 		}
 	});
-	return total.ns_per_op();
+	return total.value.ns_per_op();
 }
 
 // Producers add while one consumer removes. Time per joblet.

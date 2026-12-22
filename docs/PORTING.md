@@ -57,7 +57,7 @@ A removal that hits takes about 6 ns, so one spilled register shows. What to che
 - **`#[inline(always)]` and `#[inline(never)]` mirror the C++ annotations.** They are part of the design, not hints.
 - **Locked instructions**: 1 per add into a leaf that already has work of its priority, 1 per removal that does not empty its leaf.
 
-`crates/joblet_bench` has the same rows as `cpp_reference/bench.cpp`, and `scripts/compare.py` runs both in turns. `joblet_bench trace` runs random operations and hashes every result and statistic: it must print the same as `joblet_cpp_trace`. CI checks that on x86-64 and ARM64, against g++ and clang++.
+`crates/joblet_bench` has the same rows as `cpp_reference/bench.cpp`, and `scripts/compare.py` runs both in turns. What the threads write in a measured loop has a line of its own on both sides, `Padded` in Rust and `padded_t` in C++: `alignas` on a C++ variable does not keep others off the rest of its line, and a counter that shares it with the header of the jobs makes `bm_fork_join` 1.4 to 1.8 times as slow on a Ryzen 9 5900X. `joblet_bench trace` runs random operations and hashes every result and statistic: it must print the same as `joblet_cpp_trace`. CI checks that on x86-64 and ARM64, against g++ and clang++.
 
 ## `joblet_dispatch`
 

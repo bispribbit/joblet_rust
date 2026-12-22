@@ -171,14 +171,15 @@ The same on Windows (Ryzen 9 5900X), the first rows on one thread and the last o
 | Mixed priorities | 59.79 | 53.29 | **53.34** |
 | Steals | 13.73 | 13.88 | **14.25** |
 | Bursts of 512 | 2.87 | 2.70 | **2.74** |
-| Fork and join | 9.32 | 8.58 | **8.50** |
-| Task graph, stencil | 12.67 | 12.42 | **12.32** |
+| Fork and join | 8.62 | 8.59 | **8.68** |
+| Task graph, stencil | 12.30 | 12.46 | **11.92** |
 | Many producers, one consumer | 16.20 | 14.88 | **15.26** |
 
 How to read them:
 
 * **Setup:** the three builds run in turns, row by row: 11 rounds on GitHub's runners, 9 on the Ryzen. C++ and Rust use the same instructions, x86-64-v3 or the ARM64 baseline.
 * **Noise:** the rounds of a row differ by about 0.2% on one thread and 1% on 4 threads on Linux, by about 13% on the Ryzen, which was busy with other work, and by about 10% on macOS. Only the Linux numbers can tell a few percent apart. Another binary or another runner moves single rows by 10 to 20%, in both directions: `boost_n` on x64 went from 0.99 to 1.18 between two runs.
+* **Older than a fix of the C++ benchmark:** its counter in *Fork and join* and *Task graph, stencil* was aligned but not padded, so the compiler could put other variables on the same line, which can slow C++ down (found by the author of joblet, [issue 1](https://github.com/bispribbit/joblet_rust/issues/1)). All the numbers but these two rows on Windows are from before the fix, and we did not measure Linux and macOS again: do not read a lead of Rust in these two rows there as one of the library. On Windows the two rows are new, from 60 rounds on the Ryzen while it was mostly idle. There the fix changes nothing beyond the noise, about 1%, because neither clang-cl nor MSVC had put anything on that line that the threads read all the time.
 * **Where Rust is slower:** g++ compiles the masked misses better than LLVM does, for C++ as for Rust (`remove_miss_masked/one`: 1.1 ns against 2.3 on x64). Against clang++, two rows were slower in both of our runs on Linux: hits in a tree of one subtree on ARM64 (7 to 8%), and 4 threads that fight over one subtree on x64 (14 to 20%). The first is no slower on x64, nor the second on ARM64 and Windows, and we found no difference in the work that the two builds do.
 * **Not measured:** more than 6 threads on Windows and more than 4 on Linux. The Ryzen had too few idle cores, and a thread that loses its core stops all the others there, in C++ as in Rust.
 
