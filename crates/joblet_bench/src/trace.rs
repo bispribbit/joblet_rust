@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! A random but deterministic run of the whole public API on one thread. `cpp_reference/trace.cpp` does the same with
 //! the C++ library, so the two programs print the same hashes when the two trees make the same decisions.
 

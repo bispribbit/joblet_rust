@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Workers that sleep with the help of the tree, which knows what subtrees are idle.
 //!
 //! The scenario of `event_count_workers`, with the setting [`IdleWake`] instead of an event count. An add then returns

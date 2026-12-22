@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_idle_wake.cpp`.
 //!
 //! With idle wakes, the tree keeps one bit per subtree without an awake worker, and every add returns them. The

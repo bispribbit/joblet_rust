@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Helpers of the ported C++ tests, from `tests/sources/test_utils.h`.
 //!
 //! The C++ library builds its whole suite once per setting that it flips. Here, one binary runs every test once per

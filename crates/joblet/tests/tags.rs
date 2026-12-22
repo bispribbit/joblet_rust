@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_tags.cpp`.
 //!
 //! The tag of a joblet comes back with it whatever its way through the tree: as a resident, over the spill lists, by an

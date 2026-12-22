@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_multi_domain.cpp`.
 //!
 //! A tree with the topology [`MultiDomain`] has four levels: up to 64 domains with 1 to 64 subtrees each.

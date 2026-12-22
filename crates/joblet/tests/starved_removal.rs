@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_starved_removal.cpp`.
 //!
 //! With [`TreeSettings::STARVED_REMOVAL_PERIOD`], one removal in so many serves a lower priority that waits. It never

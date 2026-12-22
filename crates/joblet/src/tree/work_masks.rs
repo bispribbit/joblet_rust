@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Publishes and clears of the work masks.
 //!
 //! A publish goes up from the leaf and stops at the first mask that was not empty. A clear goes up from an empty leaf,

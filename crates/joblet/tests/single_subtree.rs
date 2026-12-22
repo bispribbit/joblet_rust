@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_single_subtree.cpp`.
 //!
 //! A tree with the topology [`SingleSubtree`] has no root level, and every context shares its one subtree.

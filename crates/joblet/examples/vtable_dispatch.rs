@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Jobs of different types in one tree, run through a trait object.
 //!
 //! A joblet is found again through a thin pointer, which has no room for the vtable of a `dyn Trait`. So the job that is

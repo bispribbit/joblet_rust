@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Boosts: a heartbeat thread raises joblets that wait behind more important work by one priority at a time.
 
 #![expect(

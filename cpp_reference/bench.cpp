@@ -1,3 +1,7 @@
+// Based on the benchmarks of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 // The C++ side of `joblet_bench bench`: the same workloads, loops, thread placement and clock. Keep it in step with
 // crates/joblet_bench/src/bench.rs. The rows take their names and shapes from the benchmarks of the C++ library.
 //

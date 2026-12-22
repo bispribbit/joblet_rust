@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The nodes of the tree.
 //!
 //! Every node is aligned and padded to [`FALSE_SHARING_SIZE`](crate::FALSE_SHARING_SIZE): a steal from another

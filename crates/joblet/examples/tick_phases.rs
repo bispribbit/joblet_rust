@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Frames that run in phases, on priorities that do the ordering.
 //!
 //! Every frame has three phases: pre-physics, physics and post-physics. A job adds its follow-up job to the next phase

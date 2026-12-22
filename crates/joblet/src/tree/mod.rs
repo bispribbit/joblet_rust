@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The tree, split like the implementation headers of the C++ library.
 //!
 //! Protocols that every file relies on (the `docs/details` folder of the C++ library explains them at length):

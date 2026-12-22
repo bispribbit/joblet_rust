@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Two trees with different compile-time settings in one program.
 //!
 //! The settings are the second parameter of a [`Tree`]. [`tree_settings!`] declares a type with the few that change, and

@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The atomics and cells of the tree, replaced by the ones of loom when it model checks the crate (`--cfg loom`).
 
 #[cfg(not(loom))]

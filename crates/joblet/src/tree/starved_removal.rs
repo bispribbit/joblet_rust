@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Removals that serve a lower priority now and then, see [`TreeSettings::STARVED_REMOVAL_PERIOD`].
 
 #![expect(

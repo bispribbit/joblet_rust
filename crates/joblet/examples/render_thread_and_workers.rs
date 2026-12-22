@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! A render thread and a pool of workers that sleep between frames.
 //!
 //! Every frame, the render thread adds a batch of high priority jobs and a few low priority ones, wakes the workers,

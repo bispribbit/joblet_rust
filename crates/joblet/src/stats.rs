@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 /// A snapshot of the work and the free entries of a [`Tree`](crate::Tree), for tests and diagnostics.
 ///
 /// Every entry is either free or holds one resident joblet, so once every context is flushed:

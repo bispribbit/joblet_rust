@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! A tree for more than 64 workers, or for a machine with several clusters of cores.
 //!
 //! The default tree has one root and at most 64 subtrees. With the topology [`MultiDomain`], a tree has up to 64 domains

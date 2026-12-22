@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Measurements that `cpp_reference/bench.cpp` repeats with the C++ library: the same workloads, loops, thread placement
 //! and clock. Keep the two in step. The rows take their names and shapes from the benchmarks of the C++ library.
 //!

@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Picks the instructions of the tree at run time, with `joblet_dispatch` instead of `joblet`.
 //!
 //! Runs the same jobs through every build that this processor supports, in a tree of one domain and in one of several.

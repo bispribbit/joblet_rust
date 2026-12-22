@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The smallest program: one thread adds jobs, takes them back, and runs them through a function pointer.
 //!
 //! A tree schedules joblets and runs nothing. A job embeds a [`Joblet`] next to its own data, and the loop that removes

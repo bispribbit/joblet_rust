@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_concurrency.cpp`.
 //!
 //! Every test case is ported. "tree add/add multi threaded" and "tree add/add+remove multi threaded" have the same

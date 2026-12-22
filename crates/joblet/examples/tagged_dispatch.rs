@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Jobs of three types, told apart by the tag that the tree carries along with each of them.
 //!
 //! With [`JobletPtr`] as the handle of a tree, every joblet has a tag of three bits from the add to the removal. Here it

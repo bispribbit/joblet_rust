@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_leaf_count.cpp`.
 //!
 //! Every test case is ported, for the same leaf counts. Each runs with the default settings and with every other one

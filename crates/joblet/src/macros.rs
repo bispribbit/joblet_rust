@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 /// Checks an invariant when [`HAS_ASSERT_CHECKS`](crate::HAS_ASSERT_CHECKS) is set, and costs nothing otherwise.
 macro_rules! joblet_assert {
     ($condition:expr, $message:literal) => {

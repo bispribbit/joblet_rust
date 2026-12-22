@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Joblet is a lock-free, strict-priority work tree for job schedulers.
 //!
 //! This is a native Rust port of the C++ library [joblet](https://github.com/nfrechette/joblet) by Nicholas

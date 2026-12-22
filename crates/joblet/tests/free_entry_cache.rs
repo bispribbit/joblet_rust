@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_free_entry_cache.cpp`.
 //!
 //! Every test case is ported. The two that depend on the release cache, "does not spend a stolen entry on an add" with it

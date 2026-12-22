@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! What must not compile: the `static_assert` tests and the rejected concepts of the C++ library, as doctests.
 //!
 //! `compile_fail` accepts any error, so every group starts with the same program in a form that compiles.

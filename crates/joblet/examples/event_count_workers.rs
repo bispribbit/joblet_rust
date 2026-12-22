@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Workers that sleep on an event count, for jobs that add more jobs.
 //!
 //! The scenario of `render_thread_and_workers`, except that every frame job adds a follow-up job when it runs. So every

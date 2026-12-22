@@ -206,4 +206,4 @@ cargo run --release -p joblet_bench -- bench
 
 ## License
 
-MIT, like joblet. The copyright notice of joblet is in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+[MIT](LICENSE), the license of the original. This port is a machine translation of the C++ code, made with Claude, so the copyright of the original authors applies to it: keep their notices when you copy or distribute it. The license file of joblet is reproduced in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

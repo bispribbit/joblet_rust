@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Every operation of the tree at once, from several threads, on trees so small that they spill, steal and clear their
 //! masks all the time.
 //!

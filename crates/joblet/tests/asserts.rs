@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_assert.cpp` and of the ideas of `tests/assert_modes`: which misuse a panic catches,
 //! in every build or with the assert checks only.
 //!

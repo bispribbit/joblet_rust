@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Spill lists: the joblets that found no free entry.
 //!
 //! Producers push onto a lock-free stack per subtree and priority. Whoever holds the claim of the subtree moves the

@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! A [`joblet`] work tree of 4 priorities that picks its instructions at run time.
 //!
 //! A program compiled for the baseline of its architecture runs everywhere, and misses the bit manipulation of

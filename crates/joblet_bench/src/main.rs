@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Validation and measurement of the Rust work tree against the C++ library.
 //!
 //! - `joblet_bench trace [name] [every]` runs the same random operations as `cpp_reference trace` on one thread and

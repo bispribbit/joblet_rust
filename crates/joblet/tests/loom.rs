@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Model checks of the lock-free protocols, ported from `tests/genmc` of the C++ library, with loom for `GenMC`.
 //!
 //! Every test runs two threads on a tiny tree through their interleavings, all of them or, for the largest models, those

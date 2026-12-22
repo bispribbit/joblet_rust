@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Bit scans, and the lanes of the descent bias.
 
 /// Returns a mask with every bit at or above `lane` set.

@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Free masks, allocation of entries, and the entry caches of the contexts.
 //!
 //! The free masks follow the rule of the work masks: a clear re-checks and restores. A leaf bit is only cleared when a

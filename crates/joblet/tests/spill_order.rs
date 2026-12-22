@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_spill_order.cpp`.
 //!
 //! A spill list hands its joblets back oldest first. The interface does not promise that, but without it a steady

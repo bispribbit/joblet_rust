@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 /// Optional names for the priorities of a tree of four.
 ///
 /// A tree takes any priority count up to [`MAX_PRIORITIES`](crate::MAX_PRIORITIES) and a `u32` on every call, so

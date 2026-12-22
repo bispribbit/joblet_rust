@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_batch_add.cpp`.
 //!
 //! "tree batch add traps an unregistered context" uses the context of another tree: a context is always bound here.

@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_spill.cpp`.
 //!
 //! These tests add work past the capacity of a tree, where an add has to evict less important work or to park a joblet

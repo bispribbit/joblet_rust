@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! A heartbeat that keeps low priority work from starving, and a long job that steps aside.
 //!
 //! Priorities are strict: as long as high priority jobs wait, no worker takes a low priority one. This example runs

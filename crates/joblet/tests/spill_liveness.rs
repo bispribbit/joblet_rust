@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/test_joblet_tree_spill_liveness.cpp`.
 //!
 //! Workers that remove joblets and add them back keep a tree over its capacity. No spilled joblet may stay behind.

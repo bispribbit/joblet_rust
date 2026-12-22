@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Workers that steal from their neighbors first, and from far away only after a wait.
 //!
 //! A job with a lot of data in a cache is expensive to run elsewhere. A worker can start with a narrow steal mask, here

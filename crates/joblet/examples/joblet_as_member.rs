@@ -1,3 +1,7 @@
+// Rust translation of joblet.
+// Copyright (c) 2026 Nicholas Frechette & Joblet contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Joblets anywhere in a struct, and two of them in the same object.
 //!
 //! A joblet does not have to come first: the removal steps back over its offset to find the object around it. That
